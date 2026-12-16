@@ -2,7 +2,7 @@
 
 This document records performance findings and export-format candidates for future Ableton Live Tools releases. It is meant to keep profiling notes close to the code without treating unimplemented ideas as shipped behavior.
 
-## 2026.12.16 Development Validation
+## 2026.12.16 Release Validation
 
 Locator exports now offer tempo-aware `duration_seconds`, `next_locator`, and
 `since_previous_seconds` columns. Plug-in inventories support format,
@@ -35,7 +35,7 @@ variance. Manifest parsing still retains one top-level track subtree at a time.
 Validation:
 
 - `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests`: all 82 tests passed.
-- All nine canonical Project Manifest output files compared byte-for-byte with the baseline.
+- All nine canonical Project Manifest output files compared byte-for-byte with the baseline before the release-version metadata update.
 - Existing locator TSV, CSV, and JSON metadata values remained unchanged; all-column fixtures gained the three interval columns.
 - Focused tests cover analytic tempo-ramp durations, offsets, duplicate/pre-roll locators, unknown endpoints, plain/gzip single-read timing counts, invalid-timing fallback, filtered identities, and summary counts.
 - `git diff --check` passed.

@@ -6,7 +6,7 @@ The script uses only the Python 3 standard library.
 
 ## Current Version
 
-Version: `2026.07.14`
+Version: `2026.12.16`
 
 Author: Evan Musial <evan@evan.engineer>
 
@@ -15,6 +15,14 @@ License: Creative Commons Attribution-ShareAlike 4.0 International
 This license requires that reusers give credit to the creator. It allows reusers to distribute, remix, adapt, and build upon the material in any medium or format, even for commercial purposes. If others remix, adapt, or build upon the material, they must license the modified material under identical terms.
 
 ## Release Notes
+
+### 2026.12.16
+
+- Collected raw locator, tempo-event, and time-signature-event counts during the existing inventory traversal using the shared locator collector.
+- Removed the separate timing parse while preserving raw-event counts, per-track XML ownership, and the invalid-timing zero-count fallback.
+- Measured a seven-run canonical median improvement from 2.003 seconds to 1.333 seconds (33.4% faster). Project Audit inherited a 32.4% improvement through the reused manifest.
+- Verified all nine canonical manifest output files against the pre-optimization baseline byte-for-byte before the release-version metadata update.
+- Expanded maintainer documentation and creator-metadata smoke coverage through Live 12.4.17.
 
 ### 2026.07.14
 

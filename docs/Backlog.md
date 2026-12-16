@@ -12,9 +12,10 @@ Each item keeps a plain status line instead of strike-through text:
 
 ## Current Release
 
-Version `2026.07.14` is validated for Ableton Live 12.4.3. The release adds
-unified asset enumeration, preset-reference health checks, Live creator/version
-reporting, streamed Main/PreHear asset coverage, and the Project Audit Bundle.
+Version `2026.12.16` adds locator intervals, plug-in inventory filters and
+summaries, single-pass manifest timing collection, and comprehensive Python
+maintainer documentation. The six session-file CLIs have creator-metadata smoke
+coverage through Live 12.4.17; installed catalog qualification is separate.
 
 ## ✅ Delivered
 
@@ -33,6 +34,7 @@ Delivered versions:
 - `2026.05.31`: XML parser fast paths, direct parent/depth path checks, repeatable CLI validation tests, and repeatable benchmark tooling.
 - `2026.06.02`: Standard CSV export, Adobe Audition marker export with `.csv` filenames containing tab-separated marker rows for Audition import compatibility, WebVTT chapter export, CUE sheet export, Markdown report export, and Standard MIDI locator marker export.
 - `2026.06.15`: REAPER marker CSV export, Logic Pro/Pro Tools/Cubase/Nuendo MIDI marker-map presets, optional Standard MIDI timing-map export with tempo and time-signature meta events, single-pass reuse of parsed timing data for MIDI output, and locator timing-context performance cleanup.
+- `2026.12.16`: Tempo-aware duration/previous-interval columns, next-locator labels, explicit blank/null endpoints, and comprehensive parser/export maintainer documentation.
 
 ### Extract Timeline
 
@@ -59,6 +61,7 @@ Delivered versions:
 - `2026.05.31`: Standard-library `unittest` CLI validation suite and `scripts/benchmark_validation.py` benchmark runner with optional git-ref comparison.
 - `2026.06.15`: MIDI timing-map fixture and regression checks, DAW MIDI marker-map preset checks, Project Manifest semantic checks, Project Health Checker checks, Semantic ALS Diff no-change checks, plus expanded CLI argument-error coverage.
 - `2026.07.14`: Full compatibility smoke coverage for all six CLIs using the canonical project fixture with Ableton Live 12.4.3 creator metadata.
+- `2026.12.16`: Creator-metadata smoke coverage through Live 12.4.17, 82 regression tests, and maintainer explanations for every Python file and substantive test.
 
 ### Sample & Plugin/Effects Manifest
 
@@ -70,6 +73,7 @@ Delivered versions:
 
 - `2026.06.15`: Initial `src/extract_project_manifest.py` release with `samples.tsv`, `devices.tsv`, Markdown, JSON, sample usage counts, original file size/CRC fields, default sample rate/duration fields, resolved-path checks, missing-sample status, device/plugin locations, manufacturers, formats, enabled states, placeholder states, and preset names where detectable.
 - `2026.07.14`: Unified `assets.tsv` and JSON asset inventory for samples, presets, Max for Live devices, media, and other file references, including usage/context, resolution, existence, and inside-project status.
+- `2026.12.16`: Shared single-pass timing collection, preserving raw counts and canonical output data while measuring 33.4% faster manifest bundles and 32.4% faster audits.
 
 ### Project Inventory
 
@@ -170,6 +174,18 @@ Future expansion ideas:
 - Key/scale changes.
 - Mixer changes such as volume, pan, sends, mute state, and track delay.
 - Automation added, removed, or changed.
+
+### Installed Plug-in Inventory
+
+Status: ✅ `Delivered`
+
+Export external AU, AUv3, VST, and VST3 devices indexed by Live from its scan
+cache and browser database. This is separate from plug-ins used in one set.
+
+Delivered versions:
+
+- `2026.10.30`: Published catalog exports with recorded versions/paths, hierarchical tags, exact identities, explicit unknowns, and read-only/WAL-aware source handling.
+- `2026.12.16`: Format/manufacturer/path-status filters, JSON/text summaries, retained source-summary provenance, synthetic-schema tests, and expanded maintainer documentation.
 
 ## Proposed
 

@@ -62,7 +62,7 @@ import zlib
 # File/report identities are emitted into exports. They are not inferred from
 # argv[0], so temporary benchmark copies still identify the original tool.
 SCRIPT_NAME = "extract_locators.py"
-SCRIPT_VERSION = "2026.06.15"
+SCRIPT_VERSION = "2026.12.16"
 REPORT_TITLE = "Locator Extraction Results"
 # Live coordinates are quarter-note beats, and BPM is quarter notes per minute.
 # Missing timing automation uses 120 BPM and the packed 4/4 enum 201. Pointee IDs

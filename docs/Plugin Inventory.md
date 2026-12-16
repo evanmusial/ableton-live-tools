@@ -11,6 +11,19 @@ Max for Live devices, presets, and samples are excluded. Apple's built-in Audio
 Units (manufacturer fourcc `appl`) are excluded by default; use
 `--include-system-au` to include them.
 
+## Current Version
+
+Version: `2026.12.16`
+
+## Release Notes
+
+### 2026.12.16
+
+- Added repeatable `--plugin-format`, `--manufacturer`, and `--path-status` filters across JSON, text, CSV, and TSV exports.
+- Added JSON/text `--summary-only` output, matching-record counts, and original summary provenance for filtered JSON.
+- Preserved complete matching records, including shell identities, disabled entries, raw tags, and version/path provenance.
+- Expanded maintainer documentation and synthetic-schema regression tests. Installed-catalog qualification remains documented separately below against Live 12.4.6.
+
 ## Run
 
 Let Live finish scanning plug-ins, then quit Live so its scan cache and browser

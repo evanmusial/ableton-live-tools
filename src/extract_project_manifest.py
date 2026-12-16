@@ -46,7 +46,7 @@ from extract_locators import (
 )
 
 SCRIPT_NAME = "extract_project_manifest.py"
-SCRIPT_VERSION = "2026.06.15"
+SCRIPT_VERSION = "2026.12.16"
 REPORT_TITLE = "Project Manifest Results"
 XML_READ_CHUNK_SIZE = 4 * 1024 * 1024
 

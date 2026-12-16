@@ -42,7 +42,7 @@ import tempfile
 # This version labels exported data; it does not identify an installed Live
 # version. Keep format aliases and category labels separate from device identity:
 # only the opaque dev_identifier is suitable for scanner/browser joins.
-SCRIPT_VERSION = "2026.10.24"
+SCRIPT_VERSION = "2026.12.16"
 PLUGIN_FILE_TYPE = int.from_bytes(b"plug", "big")
 FORMATS = {
     "au": "AU", "auv2": "AU", "au3": "AUv3", "auv3": "AUv3",

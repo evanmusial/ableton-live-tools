@@ -46,7 +46,7 @@ The first test layer focuses on stable user-visible behavior:
   pre-zero events, and invalid-timing inventory fallback.
 - Plug-in format/manufacturer/path filters, repeated-filter combinations,
   matching summary counts, and JSON/text summary-only output.
-- Ableton Live 12.4.3, 12.4.5, 12.4.6, and 12.4.7 compatibility across all six CLIs using the canonical project fixture with rewritten creator metadata.
+- Ableton Live 12.4.3, 12.4.5, 12.4.6, 12.4.7, and 12.4.17 creator-metadata smoke coverage across all six session-file CLIs using the canonical project fixture. These checks do not qualify independently saved sets or installed plug-in databases for each release.
 - Missing input files returning error exit code `1`.
 - Command-line argument errors returning exit code `2`.
 
