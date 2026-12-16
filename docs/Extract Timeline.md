@@ -6,7 +6,7 @@ The script uses only the Python 3 standard library.
 
 ## Current Version
 
-Version: `2026.06.15`
+Version: `2026.12.16-r2`
 
 Author: Evan Musial <evan@evan.engineer>
 
@@ -15,6 +15,13 @@ License: Creative Commons Attribution-ShareAlike 4.0 International
 This license requires that reusers give credit to the creator. It allows reusers to distribute, remix, adapt, and build upon the material in any medium or format, even for commercial purposes. If others remix, adapt, or build upon the material, they must license the modified material under identical terms.
 
 ## Release Notes
+
+### 2026.12.16-r2
+
+- Fixed `--precision=0` removing significant trailing zeroes from whole numbers or turning a known zero into an empty string.
+- Preserved whole-number seconds, beat positions, tempo values, clip durations, and preformatted tempo/ramp labels in TSV and JSON exports.
+- Retained normal rounding, positive-zero normalization, unavailable-value handling, and nonzero-precision formatting.
+- Added helper and public CLI regression tests; all 84 tests passed. Default-precision canonical TSV is unchanged, and JSON differs only in release-version metadata.
 
 ### 2026.06.15
 

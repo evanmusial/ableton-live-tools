@@ -1,6 +1,6 @@
 {
   "generated_by": "extract_locators.py",
-  "version": "2026.12.16",
+  "version": "2026.12.16-r2",
   "source_file": "/Users/evan/git/ableton-live-tools/examples/validation/RYM_2026-03.als",
   "columns": [
     "time",

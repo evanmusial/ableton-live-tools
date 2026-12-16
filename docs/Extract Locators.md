@@ -6,7 +6,7 @@ The script uses only the Python 3 standard library.
 
 ## Current Version
 
-Version: `2026.12.16`
+Version: `2026.12.16-r2`
 
 Author: Evan Musial <evan@evan.engineer>
 
@@ -15,6 +15,12 @@ License: Creative Commons Attribution-ShareAlike 4.0 International
 This license requires that reusers give credit to the creator. It allows reusers to distribute, remix, adapt, and build upon the material in any medium or format, even for commercial purposes. If others remix, adapt, or build upon the material, they must license the modified material under identical terms.
 
 ## Release Notes
+
+### 2026.12.16-r2
+
+- Fixed direct calls to `format_decimal(..., decimal_places=0)` losing significant integer zeroes, including the entire representation of zero.
+- Added shared helper coverage for positive/negative values, rounding into multiples of ten, fractional formatting, and negative-zero normalization.
+- Normal locator metadata exports continue to use three decimal places; existing export fixtures remain valid apart from their tool-version metadata.
 
 ### 2026.12.16
 

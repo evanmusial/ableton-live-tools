@@ -52,7 +52,7 @@ import zlib
 
 
 SCRIPT_NAME = "extract_timeline.py"
-SCRIPT_VERSION = "2026.06.15"
+SCRIPT_VERSION = "2026.12.16-r2"
 REPORT_TITLE = "Timeline Extraction Results"
 
 # Defaults supply usable maps when an ALS has no corresponding automation.
