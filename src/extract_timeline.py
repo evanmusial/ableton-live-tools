@@ -681,7 +681,8 @@ def format_decimal(value, precision=DEFAULT_PRECISION):
     ``None`` becomes an empty table cell. Rounding and trailing-zero
     removal affect presentation only; event calculations retain full values.
     A rounded near-zero value is forced to positive zero to avoid ``-0``
-    leaking into human-readable exports.
+    leaking into human-readable exports. Precision is a nonnegative decimal
+    count; at zero precision, every integer digit is retained, including zero.
     """
     if value is None:
         return ""
@@ -692,10 +693,10 @@ def format_decimal(value, precision=DEFAULT_PRECISION):
         rounded = 0.0
 
     text = f"{rounded:.{precision}f}"
-    # Trimming is unconditional in the current implementation. At precision
-    # zero there is no decimal point, so integer trailing zeros are also removed
-    # (for example, 120 becomes "12"). Preserve awareness of that behavior when
-    # changing formatting or adding zero-precision expectations.
+    # Only fractional padding is removable. At precision zero the string has
+    # no decimal separator, so stripping zeros would change 120 to 12 and erase 0.
+    if precision == 0:
+        return text
     return text.rstrip("0").rstrip(".")
 
 

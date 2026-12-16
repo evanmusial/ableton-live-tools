@@ -307,6 +307,36 @@ class HelperCoverageTests(unittest.TestCase):
             "mixed_audio_files",
         )
 
+    def test_decimal_formatters_preserve_integer_zeroes_at_zero_precision(self):
+        """Preserve significant integer zeroes in both numeric formatting helpers.
+
+        Whole-number precision has no fractional padding to trim. These cases
+        cover zero becoming an empty cell, positive/negative multiples of ten,
+        rounding into a trailing zero, and Python's existing ties-to-even rule.
+        Fractional cases separately protect compact formatting and positive-zero
+        normalization, which should behave the same at nonzero precision.
+        """
+        for formatter, precision_name in (
+            (extract_timeline.format_decimal, "precision"),
+            (extract_locators.format_decimal, "decimal_places"),
+        ):
+            for value, expected in (
+                (0, "0"), (-0.0, "0"), (-0.4, "0"),
+                (10, "10"), (120, "120"), (1000, "1000"),
+                (-120, "-120"), (119.6, "120"), (-119.6, "-120"),
+                (9.6, "10"), (10.5, "10"),
+            ):
+                with self.subTest(tool=formatter.__module__, value=value, precision=0):
+                    self.assertEqual(formatter(value, **{precision_name: 0}), expected)
+
+            for value, expected in ((120, "120"), (120.125, "120.125"), (-0.0004, "0")):
+                with self.subTest(tool=formatter.__module__, value=value, precision=3):
+                    self.assertEqual(formatter(value, **{precision_name: 3}), expected)
+
+        # Unknown timeline metadata must remain a blank cell, distinct from
+        # a real zero. The locator helper does not accept unavailable values.
+        self.assertEqual(extract_timeline.format_decimal(None, precision=0), "")
+
 
 class TimelineCoverageTests(unittest.TestCase):
     """

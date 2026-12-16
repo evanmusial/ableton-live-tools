@@ -270,6 +270,12 @@ python3 src/extract_timeline.py song.als --precision=9
 
 `--precision` affects `wall_time`, `wall_seconds`, `absolute_beats`, `tempo_bpm`, `duration_seconds`, and related JSON numeric fields.
 
+Use `--precision=0` for whole-number output. Values still round normally,
+including ties to the nearest even integer, and significant integer zeroes
+remain intact: `120` stays `120`, while a known zero stays `0`. Unknown optional
+numeric fields remain blank in TSV and `null` in JSON. Nonzero precision still
+removes unnecessary fractional padding, such as displaying `120.000` as `120`.
+
 ## Sample Rate And Bit Depth
 
 The script detects sample rates from Ableton `SampleRef` metadata. If every detected sample rate agrees, that rate is used for `sample_index`.
