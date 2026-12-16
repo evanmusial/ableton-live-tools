@@ -29,6 +29,8 @@ The first test layer focuses on stable user-visible behavior:
 
 - `extract_locators.py` high-resolution TSV and Mixcloud output.
 - `extract_locators.py` metadata TSV and JSON output.
+- Tempo-aware locator intervals through ramps, duplicate and pre-roll locators,
+  empty/single-locator sets, offset independence, and blank/null endpoints.
 - `extract_locators.py` standard CSV, WebVTT chapter, CUE sheet, and REAPER marker CSV output.
 - `extract_locators.py` Markdown report, Standard MIDI marker output, and optional MIDI timing-map output.
 - `extract_locators.py` Logic Pro, Pro Tools, Cubase, and Nuendo Standard MIDI marker-map preset output.
@@ -40,6 +42,10 @@ The first test layer focuses on stable user-visible behavior:
 - `audit_project.py` bundled audit output, manifest/health reuse metadata, optional same-file semantic diff output, and expected fixture counts.
 - `extract_plugin_inventory.py` synthetic scan/browser databases, external-only identity joins, Live tag hierarchy, AU component metadata, ambiguous paths, disabled entries, WAL reads and temporary-copy fallback, private search-tokenizer isolation, source protection, and text/JSON/CSV/TSV CLI exports. These are schema fixtures, separate from installed-Live compatibility qualification.
 - Unified asset enumeration, preset-reference health findings, and streamed Live 12 Main/PreHear asset coverage.
+- Single-pass manifest timing counts for plain/gzipped sets, raw duplicate and
+  pre-zero events, and invalid-timing inventory fallback.
+- Plug-in format/manufacturer/path filters, repeated-filter combinations,
+  matching summary counts, and JSON/text summary-only output.
 - Ableton Live 12.4.3, 12.4.5, 12.4.6, and 12.4.7 compatibility across all six CLIs using the canonical project fixture with rewritten creator metadata.
 - Missing input files returning error exit code `1`.
 - Command-line argument errors returning exit code `2`.

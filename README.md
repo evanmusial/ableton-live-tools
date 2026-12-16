@@ -47,13 +47,13 @@ with Live 12.4.7 creator metadata.
   changes to locators, timing maps, tracks, clips, samples, and devices/plugins.
 - Include metadata such as BPM, bar/beat position, time signature, absolute
   seconds, normalized seconds, Ableton locator IDs, and sequential track
-  numbers.
+  numbers, plus tempo-aware section durations and adjacent locator labels.
 - Validate changes against canonical Ableton Live fixture files and benchmark
   performance against another git ref.
 
 ## Tools Collection
 
-- [Plug-in Inventory](<docs/Plugin Inventory.md>): `src/extract_plugin_inventory.py` reads Live's local scan cache and browser index to export external plug-ins as formatted text, JSON, CSV, or TSV. It preserves Live's tag hierarchy and raw scanner subcategories, resolves AU component paths where possible, and reports unknown versions/paths explicitly. See its database compatibility limits separately from the released session-file tools.
+- [Plug-in Inventory](<docs/Plugin Inventory.md>): `src/extract_plugin_inventory.py` reads Live's local scan cache and browser index to export external plug-ins as formatted text, JSON, CSV, or TSV. It preserves Live's tag hierarchy and raw scanner subcategories, resolves AU component paths where possible, and reports unknown versions/paths explicitly. Filter by plug-in format, manufacturer, or path status, or request a compact JSON/text summary. See its database compatibility limits separately from the released session-file tools.
 
 - [Extract Locators](<docs/Extract Locators.md>): `src/extract_locators.py` extracts Ableton Live arrangement locators from `.als` session files and writes timestamped tracklists. It supports tempo changes, linear tempo ramps, offsets, TSV exports, CSV exports, Mixcloud exports, Adobe Audition marker exports, REAPER marker CSV exports, Logic Pro/Pro Tools/Cubase/Nuendo MIDI marker-map presets, WebVTT chapter exports, CUE sheet exports, Markdown reports, Standard MIDI marker exports with optional tempo/time-signature timing maps, JSON exports, optional key stripping, configurable TSV/CSV heading rows, and optional locator metadata columns.
 

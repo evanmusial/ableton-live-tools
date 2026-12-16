@@ -17,7 +17,7 @@ License: Creative Commons Attribution-ShareAlike 4.0 International
 import argparse
 import bisect
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import gzip
 import json
 import math
@@ -26,7 +26,7 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 import xml.parsers.expat as expat
 import zlib
 
@@ -71,6 +71,9 @@ OPTIONAL_TSV_COLUMNS = (
     "absolute_beats",
     "bar_number",
     "time_signature_section_start",
+    "duration_seconds",
+    "next_locator",
+    "since_previous_seconds",
     "locator_id",
     "track_number",
 )
@@ -121,6 +124,9 @@ COLUMN_HEADERS = {
     "time_signature_section_start": "Time Signature Section Start",
     "locator_id": "Locator ID",
     "track_number": "Track Number",
+    "duration_seconds": "Duration (Seconds)",
+    "next_locator": "Next Locator",
+    "since_previous_seconds": "Since Previous (Seconds)",
 }
 
 COLUMN_ALIASES = {
@@ -149,6 +155,9 @@ COLUMN_ALIASES = {
     "id": "locator_id",
     "track": "track_number",
     "track_no": "track_number",
+    "time_until_next": "duration_seconds",
+    "time_since_previous": "since_previous_seconds",
+    "time_since_previous_seconds": "since_previous_seconds",
 }
 
 # Ableton locator names often begin with a DJ-friendly musical key token such
@@ -265,6 +274,9 @@ class LocatorExportRow:
     bar_number: int
     time_signature_section_start: str
     track_number: int
+    duration_seconds: Optional[float] = None
+    next_locator: Optional[str] = None
+    since_previous_seconds: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -521,54 +533,51 @@ def parse_als_locator_data(als_path):
         ) from exc
 
 
-def parse_als_xml_stream(xml_stream, chunk_size=LOCATOR_XML_READ_CHUNK_SIZE):
-    """
-    Stream-parse Ableton XML and return raw timing data needed by this tool.
+class LocatorXMLCollector:
+    """Collect raw locator and timing data using a caller-owned XML path."""
 
-    The full Ableton XML can be tens or hundreds of megabytes after gzip
-    decompression. Expat lets us collect only tempo automation and arrangement
-    locators while discarding everything else as it flows past.
-    """
-    path = []
-    tempo_changes = []
-    time_signature_changes = []
-    time_signature_manual_value = None
-    locator_sources = []
-    state = {
-        "inside_tempo_candidate": False,
-        "tempo_candidate_pointee_id": None,
-        "tempo_candidate_float_events": None,
-        "tempo_candidate_enum_events": None,
-        "inside_locator": False,
-        "locator_id": None,
-        "locator_name": None,
-        "locator_beat": None,
-    }
+    def __init__(self, path):
+        """Keep timing state without owning the caller's XML traversal."""
+        self.path = path
+        self.tempo_changes = []
+        self.time_signature_changes = []
+        self.time_signature_manual_value = None
+        self.locator_sources = []
+        self.state = {
+            "inside_tempo_candidate": False,
+            "tempo_candidate_pointee_id": None,
+            "tempo_candidate_float_events": None,
+            "tempo_candidate_enum_events": None,
+            "inside_locator": False,
+            "locator_id": None,
+            "locator_name": None,
+            "locator_beat": None,
+        }
 
-    def parent_is(tag_name):
+    def parent_is(self, tag_name):
         """Return whether the current XML element has the requested parent."""
-        return len(path) >= 2 and path[-2] == tag_name
+        return len(self.path) >= 2 and self.path[-2] == tag_name
 
-    def parent_chain_is(parent_name, grandparent_name):
+    def parent_chain_is(self, parent_name, grandparent_name):
         """Match the current element's parent and grandparent tags."""
         return (
-            len(path) >= 3
-            and path[-2] == parent_name
-            and path[-3] == grandparent_name
+            len(self.path) >= 3
+            and self.path[-2] == parent_name
+            and self.path[-3] == grandparent_name
         )
 
-    def at_main_time_signature_manual():
+    def at_main_time_signature_manual(self):
         """Return whether the path targets MainTrack's manual time signature."""
         return (
-            len(path) >= 5
-            and path[-5] == "MainTrack"
-            and path[-4] == "DeviceChain"
-            and path[-3] == "Mixer"
-            and path[-2] == "TimeSignature"
-            and path[-1] == "Manual"
+            len(self.path) >= 5
+            and self.path[-5] == "MainTrack"
+            and self.path[-4] == "DeviceChain"
+            and self.path[-3] == "Mixer"
+            and self.path[-2] == "TimeSignature"
+            and self.path[-1] == "Manual"
         )
 
-    def start_element(name, attrs):
+    def start_element(self, name, attrs):
         """
         Collect relevant attributes when an XML element opens.
 
@@ -576,29 +585,25 @@ def parse_als_xml_stream(xml_stream, chunk_size=LOCATOR_XML_READ_CHUNK_SIZE):
         state. Container-close handling decides when a complete record is safe
         to append to the exported collections.
         """
-        nonlocal time_signature_manual_value
-
-        path.append(name)
-
         if name not in LOCATOR_XML_INTERESTING_TAGS:
             return
 
         if name == "AutomationEnvelope":
             # The descendant PointeeId identifies the envelope. Buffer both event
             # shapes until end_element can classify the completed candidate.
-            state["inside_tempo_candidate"] = True
-            state["tempo_candidate_pointee_id"] = None
-            state["tempo_candidate_float_events"] = []
-            state["tempo_candidate_enum_events"] = []
+            self.state["inside_tempo_candidate"] = True
+            self.state["tempo_candidate_pointee_id"] = None
+            self.state["tempo_candidate_float_events"] = []
+            self.state["tempo_candidate_enum_events"] = []
             return
 
-        if state["inside_tempo_candidate"]:
-            if name == "PointeeId" and parent_is("EnvelopeTarget"):
-                state["tempo_candidate_pointee_id"] = attrs.get("Value")
+        if self.state["inside_tempo_candidate"]:
+            if name == "PointeeId" and self.parent_is("EnvelopeTarget"):
+                self.state["tempo_candidate_pointee_id"] = attrs.get("Value")
                 return
 
-            if name == "FloatEvent" and parent_chain_is("Events", "Automation"):
-                state["tempo_candidate_float_events"].append(
+            if name == "FloatEvent" and self.parent_chain_is("Events", "Automation"):
+                self.state["tempo_candidate_float_events"].append(
                     (
                         attrs.get("Time"),
                         attrs.get("Value"),
@@ -606,8 +611,8 @@ def parse_als_xml_stream(xml_stream, chunk_size=LOCATOR_XML_READ_CHUNK_SIZE):
                 )
                 return
 
-            if name == "EnumEvent" and parent_chain_is("Events", "Automation"):
-                state["tempo_candidate_enum_events"].append(
+            if name == "EnumEvent" and self.parent_chain_is("Events", "Automation"):
+                self.state["tempo_candidate_enum_events"].append(
                     (
                         attrs.get("Time"),
                         attrs.get("Value"),
@@ -615,8 +620,8 @@ def parse_als_xml_stream(xml_stream, chunk_size=LOCATOR_XML_READ_CHUNK_SIZE):
                 )
                 return
 
-        if name == "Manual" and at_main_time_signature_manual():
-            time_signature_manual_value = int_value(
+        if name == "Manual" and self.at_main_time_signature_manual():
+            self.time_signature_manual_value = int_value(
                 attrs.get("Value"),
                 DEFAULT_TIME_SIGNATURE_VALUE,
                 "manual time signature value",
@@ -624,45 +629,41 @@ def parse_als_xml_stream(xml_stream, chunk_size=LOCATOR_XML_READ_CHUNK_SIZE):
             return
 
         if name == "Locator":
-            state["inside_locator"] = True
-            state["locator_id"] = attrs.get("Id", "")
-            state["locator_name"] = None
-            state["locator_beat"] = None
+            self.state["inside_locator"] = True
+            self.state["locator_id"] = attrs.get("Id", "")
+            self.state["locator_name"] = None
+            self.state["locator_beat"] = None
             return
 
-        if state["inside_locator"] and name == "Name" and state["locator_name"] is None:
-            state["locator_name"] = attrs.get("Value")
+        if self.state["inside_locator"] and name == "Name" and self.state["locator_name"] is None:
+            self.state["locator_name"] = attrs.get("Value")
             return
 
-        if state["inside_locator"] and name == "Time" and state["locator_beat"] is None:
-            state["locator_beat"] = float_value(
+        if self.state["inside_locator"] and name == "Time" and self.state["locator_beat"] is None:
+            self.state["locator_beat"] = float_value(
                 attrs.get("Value"),
                 0.0,
                 "locator beat",
             )
 
-    def end_element(name):
+    def end_element(self, name):
         """Finalize complete automation or locator records as containers close."""
-        if name not in LOCATOR_XML_INTERESTING_END_TAGS:
-            path.pop()
-            return
-
         if name == "AutomationEnvelope":
             # Only the target IDs used by Live's tempo and time-signature
             # automation are meaningful to locator timing; other envelopes drop.
-            if state["tempo_candidate_pointee_id"] == TEMPO_AUTOMATION_POINTEE_ID:
-                for beat_value, bpm_value in state["tempo_candidate_float_events"]:
+            if self.state["tempo_candidate_pointee_id"] == TEMPO_AUTOMATION_POINTEE_ID:
+                for beat_value, bpm_value in self.state["tempo_candidate_float_events"]:
                     beat = float_value(beat_value, 0.0, "tempo event beat")
                     bpm = float_value(bpm_value, DEFAULT_BPM, "tempo event bpm")
 
                     require_positive_bpm(bpm, "tempo event bpm")
 
-                    tempo_changes.append((beat, bpm))
+                    self.tempo_changes.append((beat, bpm))
             elif (
-                state["tempo_candidate_pointee_id"]
+                self.state["tempo_candidate_pointee_id"]
                 == TIME_SIGNATURE_AUTOMATION_POINTEE_ID
             ):
-                for beat_value, signature_value in state["tempo_candidate_enum_events"]:
+                for beat_value, signature_value in self.state["tempo_candidate_enum_events"]:
                     beat = float_value(beat_value, 0.0, "time signature event beat")
                     encoded_signature = int_value(
                         signature_value,
@@ -672,40 +673,62 @@ def parse_als_xml_stream(xml_stream, chunk_size=LOCATOR_XML_READ_CHUNK_SIZE):
                     numerator, denominator = decode_time_signature_value(
                         encoded_signature
                     )
-                    time_signature_changes.append(
+                    self.time_signature_changes.append(
                         TimeSignatureEvent(beat, numerator, denominator)
                     )
 
-            state["inside_tempo_candidate"] = False
-            state["tempo_candidate_pointee_id"] = None
-            state["tempo_candidate_float_events"] = None
-            state["tempo_candidate_enum_events"] = None
+            self.state["inside_tempo_candidate"] = False
+            self.state["tempo_candidate_pointee_id"] = None
+            self.state["tempo_candidate_float_events"] = None
+            self.state["tempo_candidate_enum_events"] = None
 
         elif name == "Locator":
-            locator_sources.append(
+            self.locator_sources.append(
                 LocatorSource(
-                    state["locator_id"] or "",
-                    state["locator_beat"] if state["locator_beat"] is not None else 0.0,
-                    state["locator_name"] or "Unnamed Locator",
+                    self.state["locator_id"] or "",
+                    self.state["locator_beat"] if self.state["locator_beat"] is not None else 0.0,
+                    self.state["locator_name"] or "Unnamed Locator",
                 )
             )
-            state["inside_locator"] = False
-            state["locator_id"] = None
-            state["locator_name"] = None
-            state["locator_beat"] = None
+            self.state["inside_locator"] = False
+            self.state["locator_id"] = None
+            self.state["locator_name"] = None
+            self.state["locator_beat"] = None
 
+    def result(self):
+        """Return raw timing events, manual signature, and locator sources."""
+        return (
+            self.tempo_changes,
+            self.time_signature_changes,
+            self.time_signature_manual_value,
+            self.locator_sources,
+        )
+
+
+def parse_als_xml_stream(xml_stream, chunk_size=LOCATOR_XML_READ_CHUNK_SIZE):
+    """Stream raw locator and timing data without retaining the XML tree."""
+    path = []
+    collector = LocatorXMLCollector(path)
+
+    def start_element(name, attrs):
+        """Track XML ancestry and collect only timing-relevant attributes."""
+        path.append(name)
+        if name in LOCATOR_XML_INTERESTING_TAGS:
+            collector.start_element(name, attrs)
+
+    def end_element(name):
+        """Finalize timing records before leaving their XML context."""
+        if name in LOCATOR_XML_INTERESTING_END_TAGS:
+            collector.end_element(name)
         path.pop()
 
     parser = expat.ParserCreate()
     parser.StartElementHandler = start_element
     parser.EndElementHandler = end_element
-
     for chunk in iter(lambda: xml_stream.read(chunk_size), b""):
         parser.Parse(chunk, False)
-
     parser.Parse(b"", True)
-
-    return tempo_changes, time_signature_changes, time_signature_manual_value, locator_sources
+    return collector.result()
 
 
 def format_timestamp(total_seconds, precision=0):
@@ -1263,19 +1286,18 @@ def extract_locator_data(
     rows.sort(key=lambda item: item.output_seconds)
 
     numbered_rows = [
-        LocatorExportRow(
-            output_seconds=row.output_seconds,
-            name=row.name,
-            locator_id=row.locator_id,
-            absolute_beats=row.absolute_beats,
-            absolute_seconds=row.absolute_seconds,
-            normalized_seconds=row.normalized_seconds,
-            tempo_bpm=row.tempo_bpm,
-            song_position=row.song_position,
-            time_signature=row.time_signature,
-            bar_number=row.bar_number,
-            time_signature_section_start=row.time_signature_section_start,
+        replace(
+            row,
             track_number=index + track_number_offset,
+            duration_seconds=(
+                rows[index].absolute_seconds - row.absolute_seconds
+                if index < len(rows) else None
+            ),
+            next_locator=rows[index].name if index < len(rows) else None,
+            since_previous_seconds=(
+                row.absolute_seconds - rows[index - 2].absolute_seconds
+                if index > 1 else None
+            ),
         )
         for index, row in enumerate(rows, start=1)
     ]
@@ -1384,6 +1406,13 @@ def tsv_value(row, column_name, precision=0):
     if column_name == "track_number":
         return str(row.track_number)
 
+    if column_name == "next_locator":
+        return row.next_locator if row.next_locator is not None else ""
+
+    if column_name in ("duration_seconds", "since_previous_seconds"):
+        value = getattr(row, column_name)
+        return format_decimal(value) if value is not None else ""
+
     raise LocatorToolError(
         "Unknown export column requested.",
         [("column", column_name)],
@@ -1427,6 +1456,13 @@ def json_value(row, column_name, precision=0):
 
     if column_name == "track_number":
         return row.track_number
+
+    if column_name == "next_locator":
+        return row.next_locator
+
+    if column_name in ("duration_seconds", "since_previous_seconds"):
+        value = getattr(row, column_name)
+        return round(value, DEFAULT_METADATA_DECIMAL_PLACES) if value is not None else None
 
     raise LocatorToolError(
         "Unknown export column requested.",
@@ -2224,6 +2260,19 @@ def parse_args():
         type=int,
         default=0,
         help="Offset track numbers. Use 4 to start at 5, or -1 to start at 0.",
+    )
+
+    parser.add_argument(
+        "--include-duration-seconds", action="store_true",
+        help="Add tempo-aware seconds until the next locator; blank for the last locator.",
+    )
+    parser.add_argument(
+        "--include-next-locator", action="store_true",
+        help="Add the next exported locator label; blank for the last locator.",
+    )
+    parser.add_argument(
+        "--include-since-previous-seconds", action="store_true",
+        help="Add tempo-aware seconds since the previous locator; blank for the first.",
     )
 
     parser.add_argument(

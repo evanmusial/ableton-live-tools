@@ -1,5 +1,6 @@
 """End-to-end regression tests for the public Ableton Live Tools CLIs."""
 
+import csv
 import gzip
 import json
 import os
@@ -325,21 +326,17 @@ class CliValidationTests(unittest.TestCase):
                 actual_tsv,
             )
 
-            metadata_rows = [
-                line.rstrip("\n").split("\t")
-                for line in (EXAMPLES_DIR / "RYM_2026-03_locators_metadata.tsv")
-                .read_text(encoding="utf-8")
-                .splitlines()
-            ]
-            timeline_rows = [
-                line.rstrip("\n").split("\t")
-                for line in actual_tsv.read_text(encoding="utf-8").splitlines()
-            ]
-
             expected_rows = [["Wall Seconds", "Name", "Event ID", "Absolute Beats"]]
-
-            for row in metadata_rows[1:]:
-                expected_rows.append([row[5], row[1], row[10], row[7]])
+            with (EXAMPLES_DIR / "RYM_2026-03_locators_metadata.tsv").open(
+                newline="", encoding="utf-8",
+            ) as stream:
+                for row in csv.DictReader(stream, delimiter="\t"):
+                    expected_rows.append([
+                        row["Absolute Seconds"], row["Locator Name"],
+                        row["Locator ID"], row["Absolute Beats"],
+                    ])
+            with actual_tsv.open(newline="", encoding="utf-8") as stream:
+                timeline_rows = list(csv.reader(stream, delimiter="\t"))
 
             self.assertEqual(timeline_rows, expected_rows)
 

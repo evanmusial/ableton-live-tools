@@ -32,6 +32,40 @@ remain unambiguous. The export format defaults to the output extension; use
 `--format=json|csv|tsv|txt` to override it. `--output -` writes to standard output,
 with progress and warnings on standard error.
 
+## Filters and summaries
+
+Filter the exported records by format, manufacturer, or recorded path status:
+
+```bash
+python3 src/extract_plugin_inventory.py --plugin-format AU --output aus.json
+python3 src/extract_plugin_inventory.py --manufacturer Waves --plugin-format VST3 --output waves.tsv
+python3 src/extract_plugin_inventory.py --path-status missing --path-status unknown --output unresolved.txt
+python3 src/extract_plugin_inventory.py --plugin-format AU --summary-only --output au-summary.txt
+```
+
+- `--plugin-format`: `AU`, `AUv3`, `VST`, or `VST3`, case-insensitive. `AUv2`
+  and `VST2` are aliases for `AU` and `VST`.
+- `--manufacturer`: a case-insensitive substring of the recorded manufacturer.
+- `--path-status`: `existing` for a path found locally, `missing` for a local
+  path checked but not found, or `unknown` when no path is recorded or its
+  existence cannot be checked on this host, such as a Windows path on macOS.
+
+Repeat any filter to accept multiple values within that filter. Different
+filters combine: `--plugin-format AU --plugin-format VST3 --manufacturer Waves`
+selects Waves AU and VST3 records. Filtering preserves complete matching records,
+including disabled entries, shell identities, versions, and nested tags.
+An empty match is a successful export with zero records.
+
+All export formats honor the filters. JSON and text summaries count the matching
+records. Filtered JSON also includes `filters` and `unfiltered_summary`, retaining
+the original source inventory counts and system-AU exclusion count. Without
+filters, the existing report structure is unchanged.
+
+`--summary-only` omits plug-in rows from JSON or the detailed manufacturer
+sections from text. It retains counts, source information, warnings, and active
+filters. It requires JSON or text output. Filters and summaries cannot be combined
+with `--inspect-schema`.
+
 The default output is `plugins.json` in the current directory. Existing exports
 are replaced atomically. Exports inside the source databases' directories are
 refused to protect Live's database files and sidecars.

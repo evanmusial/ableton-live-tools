@@ -392,6 +392,25 @@ Available columns are:
 - `time_signature_section_start`: the song position where the current time signature began.
 - `locator_id`: the Ableton locator ID.
 - `track_number`: sequential track number after sorting locators by time.
+- `duration_seconds`: tempo-aware seconds until the next locator.
+- `next_locator`: the next locator's exported label, including any `--strip-keys` cleanup.
+- `since_previous_seconds`: tempo-aware seconds since the previous locator.
+
+The interval columns use exact elapsed seconds from the tempo map, including
+tempo ramps. They are independent of normalization, user offsets, and displayed
+timestamp rounding. Locators are sorted chronologically; locators at the same
+time retain their source order and have a zero-second interval between them.
+The last locator has no known duration or next label, and the first has no
+previous interval. These unavailable values are blank in TSV, CSV, and Markdown,
+and `null` in JSON. The final duration is not inferred from the end of the song.
+
+```bash
+python3 src/extract_locators.py song.als --columns=time,label,duration_seconds,next_locator,since_previous_seconds --json=sections.json
+python3 src/extract_locators.py song.als --include-duration-seconds --include-next-locator --include-since-previous-seconds
+```
+
+`--columns=all` and `--all-columns` include the interval columns. The default
+two-column export remains `time,label`.
 
 Use `--track-number-offset` when exporting `track_number`:
 

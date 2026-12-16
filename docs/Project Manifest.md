@@ -39,6 +39,14 @@ This license requires that reusers give credit to the creator. It allows reusers
 
 Ableton `.als` files are XML documents, usually gzip-compressed. Project Manifest streams each top-level track subtree, extracts inventory data from that track, clears the subtree, and moves on. This keeps memory behavior much better than building the full uncompressed XML tree while still allowing detailed track-local parsing.
 
+Locator, tempo-event, and time-signature-event counts are collected during the
+same streaming traversal using the locator extractor's shared timing collector.
+There is no separate full-file timing pass. Counts retain raw-event semantics,
+including pre-zero and duplicate events; invalid timing data retains the
+existing zero-count fallback while the rest of the inventory is exported.
+The same improvement applies to Project Health, Project Audit, and manifest
+extraction within Semantic ALS Diff.
+
 The tool writes one report directory. By default, the directory is named:
 
 ```text

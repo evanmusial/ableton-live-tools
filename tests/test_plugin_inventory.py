@@ -359,6 +359,97 @@ class PluginInventoryTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["summary"]["records"], 5)
         self.assertIn("Exported 5", result.stderr)
 
+    def test_filters_combine_without_dropping_shell_identities_or_metadata(self):
+        report = self.build()
+        filtered = inventory.filter_inventory(
+            report, plugin_formats=["VST3"], manufacturers=["EXAMPLE"], path_statuses=["missing"],
+        )
+        self.assertEqual(filtered["summary"]["records"], 2)
+        self.assertEqual(filtered["summary"]["format_identities"], 2)
+        self.assertEqual(filtered["unfiltered_summary"]["records"], 5)
+        self.assertEqual(report["summary"]["records"], 5)
+        self.assertEqual(len(report["plugins"]), 5)
+        original = next(p for p in report["plugins"] if p["dev_identifier"] == EQ_ID)
+        self.assertEqual(next(p for p in filtered["plugins"] if p["dev_identifier"] == EQ_ID), original)
+        self.assertEqual({p["enabled"] for p in filtered["plugins"]}, {0, 1})
+
+    def test_cli_repeated_formats_and_manufacturers_accept_common_aliases(self):
+        result = self.run_cli(
+            "--plugin-format", "auv2", "--plugin-format", "vst2",
+            "--manufacturer", "example", "--manufacturer", "TEST", "--output", "-",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual({p["dev_identifier"] for p in report["plugins"]}, {AU_ID, VST_ID})
+        self.assertEqual(report["filters"]["plugin_formats"], ["AU", "VST"])
+        self.assertEqual(report["summary"]["records"], 2)
+
+    def test_path_status_distinguishes_missing_unknown_and_existing_bundles(self):
+        create_au_bundle(self.au_root)
+        report = self.build()
+        existing = inventory.filter_inventory(report, path_statuses=["existing"])
+        self.assertEqual([p["dev_identifier"] for p in existing["plugins"]], [AU_ID])
+        missing = inventory.filter_inventory(report, path_statuses=["missing"])
+        self.assertIn(EQ_ID, {p["dev_identifier"] for p in missing["plugins"]})
+        unknown = inventory.filter_inventory(report, path_statuses=["unknown"])
+        self.assertIn("device:vst3:audiofx:remembered", {p["dev_identifier"] for p in unknown["plugins"]})
+        if os.name != "nt":
+            self.assertIn(VST_ID, {p["dev_identifier"] for p in unknown["plugins"]})
+            self.assertNotIn(VST_ID, {p["dev_identifier"] for p in missing["plugins"]})
+        result = self.run_cli(
+            "--au-root", self.au_root, "--path-status", "missing",
+            "--path-status", "unknown", "--output", "-",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["summary"]["records"], 4)
+
+    def test_filtered_csv_preserves_rows_and_empty_filters_complete_successfully(self):
+        output = self.root / "filtered.csv"
+        result = self.run_cli("--plugin-format", "VST3", "--path-status", "missing", "--output", output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with output.open(newline="", encoding="utf-8") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({p["format"] for p in rows}, {"VST3"})
+        result = self.run_cli("--manufacturer", "no such manufacturer", "--output", "-")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["plugins"], [])
+        self.assertEqual(report["summary"]["records"], 0)
+
+    def test_filtered_summary_reports_match_counts_without_plugin_details(self):
+        for output_format in ("json", "txt"):
+            with self.subTest(output_format=output_format):
+                result = self.run_cli(
+                    "--plugin-format", "vst3", "--manufacturer", "example",
+                    "--path-status", "missing", "--summary-only", "--format", output_format,
+                    "--output", "-",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if output_format == "json":
+                    report = json.loads(result.stdout)
+                    self.assertNotIn("plugins", report)
+                    self.assertEqual(report["summary"]["records"], 2)
+                    self.assertEqual(report["unfiltered_summary"]["records"], 5)
+                else:
+                    self.assertIn("Matched 2 of 5 records", result.stdout)
+                    self.assertIn("Underlying database records: 2", result.stdout)
+                    self.assertNotIn("Shell Second", result.stdout)
+                    self.assertNotIn("MANUFACTURERS", result.stdout)
+
+    def test_invalid_filter_combinations_fail_as_cli_usage_errors(self):
+        for arguments in (
+            ("--plugin-format", "AAX"),
+            ("--manufacturer", " "),
+            ("--path-status", "failed"),
+            ("--summary-only", "--format", "csv"),
+            ("--inspect-schema", "--plugin-format", "AU"),
+        ):
+            with self.subTest(arguments=arguments):
+                result = self.run_cli(*arguments, "--output", "-")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_text_report_groups_manufacturers_and_keeps_versions_paths_and_tags(self):
         bundle = create_au_bundle(self.au_root)
         output = self.root / "plugins.txt"

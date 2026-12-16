@@ -26,6 +26,12 @@ import time
 import xml.etree.ElementTree as ET
 import zlib
 
+from extract_locators import (
+    LOCATOR_XML_INTERESTING_END_TAGS,
+    LOCATOR_XML_INTERESTING_TAGS,
+    LocatorToolError,
+    LocatorXMLCollector,
+)
 
 SCRIPT_NAME = "extract_project_manifest.py"
 SCRIPT_VERSION = "2026.06.15"
@@ -794,19 +800,6 @@ def update_asset_manifest(assets, asset, als_path):
     existing.inside_project = existing.inside_project or asset.inside_project
 
 
-def parse_locator_timing_counts(als_path):
-    """Use the locator parser for timing counts without duplicating that logic."""
-    try:
-        import extract_locators
-
-        tempo_events, time_signature_events, _manual_value, locators = (
-            extract_locators.parse_als_locator_data(als_path)
-        )
-        return len(locators), len(tempo_events), len(time_signature_events)
-    except Exception:
-        return 0, 0, 0
-
-
 def parse_project_manifest(als_path):
     """
     Stream an Ableton session into a project manifest.
@@ -814,18 +807,14 @@ def parse_project_manifest(als_path):
     Only one complete top-level track subtree is retained at a time, which keeps
     memory bounded while still supporting parent-aware clip, device, and rack
     inspection. File references outside normal tracks are collected as they
-    close so Main and PreHear assets are not lost.
+    close so Main and PreHear assets are not lost. The shared locator collector
+    reads timing attributes during this same traversal, before elements clear.
     """
-    locator_count, tempo_count, time_signature_count = parse_locator_timing_counts(
-        als_path
-    )
     manifest = ProjectManifest(
         source_file=display_path(als_path),
-        locator_count=locator_count,
-        tempo_event_count=tempo_count,
-        time_signature_event_count=time_signature_count,
     )
     path = []
+    timing = LocatorXMLCollector(path)
     track_index = 0
     active_track_depth = None
 
@@ -847,6 +836,14 @@ def parse_project_manifest(als_path):
                     if event == "start":
                         path.append(element.tag)
 
+                        if timing is not None and element.tag in LOCATOR_XML_INTERESTING_TAGS:
+                            try:
+                                timing.start_element(element.tag, element.attrib)
+                            except (LocatorToolError, ValueError, OverflowError):
+                                # Keep the existing zero-count fallback for invalid
+                                # timing data while still exporting the inventory.
+                                timing = None
+
                         if element.tag == "Ableton":
                             manifest.ableton_creator = element.attrib.get("Creator", "")
                             manifest.ableton_major_version = element.attrib.get(
@@ -862,6 +859,12 @@ def parse_project_manifest(als_path):
                             if parent_tag in ("Tracks", "ReturnTracks", "LiveSet"):
                                 active_track_depth = len(path)
                         continue
+
+                    if timing is not None and element.tag in LOCATOR_XML_INTERESTING_END_TAGS:
+                        try:
+                            timing.end_element(element.tag)
+                        except (LocatorToolError, ValueError, OverflowError):
+                            timing = None
 
                     if (
                         active_track_depth is not None
@@ -956,6 +959,10 @@ def parse_project_manifest(als_path):
             [("path", display_path(als_path)), ("detail", exc)],
         ) from exc
 
+    if timing is not None:
+        manifest.locator_count = len(timing.locator_sources)
+        manifest.tempo_event_count = len(timing.tempo_changes)
+        manifest.time_signature_event_count = len(timing.time_signature_changes)
     return manifest
 
 

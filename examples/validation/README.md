@@ -10,7 +10,7 @@ These files are canonical examples for future testing and validation of
 - `RYM_2026-03_mixcloud.txt`: Expected Mixcloud output generated with the standard options.
 - `RYM_2026-03_locators_highres.tsv`: Expected TSV output generated with high precision, custom headings, and a 27-second offset.
 - `RYM_2026-03_mixcloud_highres.txt`: Expected Mixcloud output generated with high precision, custom headings, and a 27-second offset.
-- `RYM_2026-03_locators_metadata.tsv`: Expected TSV output generated with every metadata column, including tempo, song position, time signature, absolute seconds, normalized seconds, absolute beats, bar number, time signature section start, locator ID, and track number.
+- `RYM_2026-03_locators_metadata.tsv`: Expected TSV output generated with every metadata column, including tempo, song position, time signature, absolute seconds, normalized seconds, absolute beats, bar number, time signature section start, locator ID, track number, duration seconds, next locator label, and seconds since the previous locator.
 - `RYM_2026-03_locators_metadata.json`: Expected pretty JSON output generated with the same metadata columns.
 - `RYM_2026-03_locators_metadata.csv`: Expected standard comma-separated CSV output generated with the same metadata columns.
 - `RYM_2026-03_audition_markers.csv`: Expected Adobe Audition marker import output generated with a 27-second offset. The `.csv` filename extension is intentional for Audition import compatibility, but the file contents are tab-separated marker rows.

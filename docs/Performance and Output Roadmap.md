@@ -2,6 +2,44 @@
 
 This document records performance findings and export-format candidates for future Ableton Live Tools releases. It is meant to keep profiling notes close to the code without treating unimplemented ideas as shipped behavior.
 
+## 2026.12.16 Development Validation
+
+Locator exports now offer tempo-aware `duration_seconds`, `next_locator`, and
+`since_previous_seconds` columns. Plug-in inventories support format,
+manufacturer, and path-status filters plus JSON/text summary-only output.
+Project Manifest now shares the locator XML collector during its inventory
+traversal, removing the separate full-file timing pass. Health checks and audit
+bundles inherit that improvement through the manifest parser.
+
+Measurements used `examples/validation/RYM_2026-03.als` and Python 3.15.3 on
+macOS. Each value is the median of seven CLI-reported elapsed times. Baseline
+commit `17901d7` and the working tree were interleaved, reversing their order on
+alternate runs. Cases and arguments came from `scripts/benchmark_validation.py`.
+For this comparison, the audit script and its import dependencies were also
+materialized from the baseline commit; the standard harness still treats that
+case as current-only.
+
+| Tool / Export Shape | Baseline Median | Current Median | Change |
+| --- | ---: | ---: | ---: |
+| Locator metadata TSV + JSON | `0.713s` | `0.694s` | `2.7%` faster |
+| Timeline locator-only TSV | `0.723s` | `0.722s` | `0.1%` faster |
+| Timeline beat-grid core TSV | `0.792s` | `0.786s` | `0.8%` faster |
+| Timeline full TSV + JSON | `0.803s` | `0.801s` | `0.2%` faster |
+| Project Manifest full bundle | `2.003s` | `1.333s` | `33.4%` faster |
+| Project Audit default bundle | `1.984s` | `1.341s` | `32.4%` faster |
+
+The manifest and audit improvements exceed the proposed 20–30% runtime goal on
+this fixture. The locator/timeline changes are small enough to treat as runtime
+variance. Manifest parsing still retains one top-level track subtree at a time.
+
+Validation:
+
+- `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests`: all 82 tests passed.
+- All nine canonical Project Manifest output files compared byte-for-byte with the baseline.
+- Existing locator TSV, CSV, and JSON metadata values remained unchanged; all-column fixtures gained the three interval columns.
+- Focused tests cover analytic tempo-ramp durations, offsets, duplicate/pre-roll locators, unknown endpoints, plain/gzip single-read timing counts, invalid-timing fallback, filtered identities, and summary counts.
+- `git diff --check` passed.
+
 ## 2026.07.14 Release Validation
 
 Version `2026.07.14` adds unified asset enumeration, preset-reference health checks, Ableton creator/version reporting, streamed Main/PreHear asset coverage, and the Project Audit Bundle release. It also fixes the benchmark ref harness so imported dependencies are materialized under importable filenames before comparisons run.

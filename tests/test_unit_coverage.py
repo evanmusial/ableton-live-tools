@@ -723,6 +723,9 @@ class LocatorCoverageTests(unittest.TestCase):
             bar_number=5,
             time_signature_section_start="1.1.1",
             track_number=3,
+            duration_seconds=10.25,
+            next_locator="Next Track",
+            since_previous_seconds=5.5,
         )
 
     def test_locator_serializers_and_column_parsers(self):

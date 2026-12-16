@@ -610,6 +610,47 @@ def inventory_summary(plugins, excluded_system_au=0):
     }
 
 
+def normalize_plugin_format(value):
+    """Accept common format spellings while keeping Live's canonical labels."""
+    formats = {"au": "AU", "auv2": "AU", "auv3": "AUv3",
+               "vst": "VST", "vst2": "VST", "vst3": "VST3"}
+    try:
+        return formats[value.casefold()]
+    except KeyError as error:
+        raise argparse.ArgumentTypeError("choose AU, AUv3, VST (VST2), or VST3") from error
+
+
+def filter_inventory(report, plugin_formats=(), manufacturers=(), path_statuses=()):
+    """Filter complete records and retain the source inventory's summary."""
+    if not (plugin_formats or manufacturers or path_statuses):
+        return report
+    selected = []
+    for plugin in report["plugins"]:
+        if plugin_formats and plugin["format"] not in plugin_formats:
+            continue
+        if manufacturers and not any(
+            name.casefold() in (plugin["vendor"] or "").casefold()
+            for name in manufacturers
+        ):
+            continue
+        if plugin["path_exists"] is None:
+            path_status = "unknown"
+        else:
+            path_status = "existing" if plugin["path_exists"] else "missing"
+        if path_statuses and path_status not in path_statuses:
+            continue
+        selected.append(plugin)
+    return {
+        **report,
+        "filters": {"plugin_formats": list(plugin_formats),
+                    "manufacturers": list(manufacturers),
+                    "path_statuses": list(path_statuses)},
+        "unfiltered_summary": report["summary"],
+        "summary": inventory_summary(selected),
+        "plugins": selected,
+    }
+
+
 def build_inventory(plugins_db, files_db, au_roots, warnings, include_system_au=False):
     """Assemble a provenance-bearing inventory from the selected databases."""
     with ExitStack() as stack:
@@ -660,7 +701,7 @@ def build_inventory(plugins_db, files_db, au_roots, warnings, include_system_au=
     }
 
 
-def write_text_report(report, stream):
+def write_text_report(report, stream, summary_only=False):
     """Write manufacturer sections with consolidated products and original tags."""
     title = "ABLETON LIVE - PLUG-IN INVENTORY BY MANUFACTURER"
     stream.write(title + "\n" + "=" * len(title) + "\n\n")
@@ -672,9 +713,16 @@ def write_text_report(report, stream):
     stream.write(f"Exported (UTC): {report['generated_at']}\n")
     summary = report["summary"]
     products = group_products(report["plugins"])
+    if "filters" in report:
+        stream.write("Filters: " + "; ".join(
+            f"{name}: {', '.join(values)}"
+            for name, values in report["filters"].items() if values
+        ) + "\n")
+        stream.write(f"Matched {summary['records']} of {report['unfiltered_summary']['records']} records.\n")
     stream.write(f"Named plug-in groups: {len(products)}\n")
-    stream.write("Formats, duplicate scan paths, and Waves channel variants are grouped underneath each name.\n")
-    stream.write("Groups use creator and display name; separate release names remain separate.\n")
+    if not summary_only:
+        stream.write("Formats, duplicate scan paths, and Waves channel variants are grouped underneath each name.\n")
+        stream.write("Groups use creator and display name; separate release names remain separate.\n")
     formats = defaultdict(set)
     for plugin in report["plugins"]:
         formats[plugin["format"]].add(plugin["dev_identifier"])
@@ -685,13 +733,16 @@ def write_text_report(report, stream):
     if summary.get("excluded_system_au"):
         stream.write(f"Built-in Apple Audio Units excluded: {summary['excluded_system_au']}\n")
     stream.write(f"Unknown versions: {summary['without_version']} | Unknown paths: {summary['without_path']}\n")
-    stream.write("\nOrder: manufacturer, then plug-in name, like All Plug-ins.\n")
-    stream.write("Live's original categories and tag hierarchies are listed with each variant.\n")
+    if not summary_only:
+        stream.write("\nOrder: manufacturer, then plug-in name, like All Plug-ins.\n")
+        stream.write("Live's original categories and tag hierarchies are listed with each variant.\n")
     stream.write("Cached and disabled entries are retained; this inventory does not test loadability.\n")
     for warning in report["warnings"]:
         stream.write(f"Note: {warning}\n")
     for note in report.get("catalog_notes", []):
         stream.write(f"Note: {note}\n")
+    if summary_only:
+        return
     manufacturers = defaultdict(list)
     for product in products:
         manufacturers[creator_key(product["creators"][0])].append(product)
@@ -747,13 +798,17 @@ def write_text_variant(plugin, stream):
             stream.write(f"        {candidate['path']} (bundle version: {candidate['bundle_version'] or 'Unknown'})\n")
 
 
-def write_report(report, stream, output_format):
+def write_report(report, stream, output_format, summary_only=False):
     """Write lossless JSON or delimited rows with JSON nested-field cells."""
     if output_format == "txt":
-        write_text_report(report, stream)
+        write_text_report(report, stream, summary_only=summary_only)
         return
     if output_format == "json":
-        json.dump(report, stream, indent=2, ensure_ascii=False)
+        payload = (
+            {key: value for key, value in report.items() if key != "plugins"}
+            if summary_only else report
+        )
+        json.dump(payload, stream, indent=2, ensure_ascii=False)
         stream.write("\n")
         return
     writer = csv.DictWriter(stream, CSV_FIELDS, delimiter="\t" if output_format == "tsv" else ",")
@@ -766,10 +821,10 @@ def write_report(report, stream, output_format):
         })
 
 
-def save_report(report, output, output_format, source_paths):
+def save_report(report, output, output_format, source_paths, summary_only=False):
     """Replace an export atomically and prevent writes into Live's DB folders."""
     if output == "-":
-        write_report(report, sys.stdout, output_format)
+        write_report(report, sys.stdout, output_format, summary_only=summary_only)
         return
     destination = Path(output).expanduser().resolve()
     if any(destination.is_relative_to(path.parent) for path in source_paths if path):
@@ -781,7 +836,7 @@ def save_report(report, output, output_format, source_paths):
             prefix=".plugin-inventory-", delete=False,
         ) as stream:
             temporary = Path(stream.name)
-            write_report(report, stream, output_format)
+            write_report(report, stream, output_format, summary_only=summary_only)
         temporary.replace(destination)
     finally:
         if temporary and temporary.exists():
@@ -800,6 +855,16 @@ def main(argv=None):
     parser.add_argument("--output", default="plugins.json", help="Export path, or - for stdout")
     parser.add_argument("--format", choices=("json", "csv", "tsv", "txt"),
                         help="Defaults to the output extension, otherwise JSON")
+    parser.add_argument("--plugin-format", action="append", type=normalize_plugin_format,
+                        choices=("AU", "AUv3", "VST", "VST3"), default=[],
+                        help="Keep this plug-in format; repeatable; also accepts AUv2/VST2")
+    parser.add_argument("--manufacturer", action="append", default=[],
+                        help="Keep a case-insensitive manufacturer substring; repeatable")
+    parser.add_argument("--path-status", action="append", default=[],
+                        choices=("existing", "missing", "unknown"),
+                        help="Keep this path status; repeatable; unknown includes foreign paths")
+    parser.add_argument("--summary-only", action="store_true",
+                        help="Write counts and source metadata without plug-in rows (JSON/text)")
     parser.add_argument("--require-browser", action="store_true",
                         help="Fail if the browser database or keyword schema is unavailable")
     parser.add_argument("--include-system-au", action="store_true",
@@ -807,6 +872,15 @@ def main(argv=None):
     parser.add_argument("--inspect-schema", action="store_true",
                         help="Export table/column diagnostics as JSON instead of plug-ins")
     args = parser.parse_args(argv)
+    if any(not name.strip() for name in args.manufacturer):
+        parser.error("--manufacturer must contain a non-blank name")
+    if args.inspect_schema and (args.plugin_format or args.manufacturer or args.path_status or args.summary_only):
+        parser.error("inventory filters and --summary-only cannot be combined with --inspect-schema")
+    output_format = args.format or Path(args.output).suffix.lstrip(".").lower()
+    if output_format not in ("json", "csv", "tsv", "txt"):
+        output_format = "json"
+    if args.summary_only and output_format not in ("json", "txt"):
+        parser.error("--summary-only requires JSON or text output")
     warnings = []
     try:
         directory = args.database_dir.expanduser().resolve()
@@ -817,9 +891,6 @@ def main(argv=None):
                 f"No Live databases found in {directory}. Run on the Live computer after a "
                 "plug-in scan, or supply --database-dir / --plugins-db / --files-db."
             )
-        output_format = args.format or Path(args.output).suffix.lstrip(".").lower()
-        if output_format not in ("json", "csv", "tsv", "txt"):
-            output_format = "json"
         if args.inspect_schema:
             report = {"databases": []}
             for path in dict.fromkeys(p for p in (plugins_db, files_db) if p):
@@ -836,7 +907,8 @@ def main(argv=None):
                 plugins_db, files_db, default_au_roots() + args.au_root, warnings,
                 include_system_au=args.include_system_au,
             )
-        save_report(report, args.output, output_format, (plugins_db, files_db))
+            report = filter_inventory(report, args.plugin_format, args.manufacturer, args.path_status)
+        save_report(report, args.output, output_format, (plugins_db, files_db), args.summary_only)
         for warning in warnings:
             print(f"Warning: {warning}", file=sys.stderr)
         if not args.inspect_schema:

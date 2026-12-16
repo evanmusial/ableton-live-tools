@@ -22,9 +22,9 @@ export from Ableton Live sessions over future releases.
 - [ ] Tempo ramp start BPM and end BPM.
 - [ ] Offset applied in seconds.
 - [ ] Normalization amount in seconds.
-- [ ] Time until the next locator.
-- [ ] Time since the previous locator.
-- [ ] Section duration.
+- [x] Time until the next locator (`duration_seconds`).
+- [x] Time since the previous locator (`since_previous_seconds`).
+- [x] Section duration between consecutive locators, with the next exported label (`next_locator`).
 - [ ] Extracted musical key prefix.
 - [ ] Clean label while preserving the original locator label.
 - [ ] Filename-safe label slug.
