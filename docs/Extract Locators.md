@@ -6,7 +6,7 @@ The script uses only the Python 3 standard library.
 
 ## Current Version
 
-Version: `2026.06.15`
+Version: `2026.12.16`
 
 Author: Evan Musial <evan@evan.engineer>
 
@@ -15,6 +15,14 @@ License: Creative Commons Attribution-ShareAlike 4.0 International
 This license requires that reusers give credit to the creator. It allows reusers to distribute, remix, adapt, and build upon the material in any medium or format, even for commercial purposes. If others remix, adapt, or build upon the material, they must license the modified material under identical terms.
 
 ## Release Notes
+
+### 2026.12.16
+
+- Added optional `duration_seconds`, `next_locator`, and `since_previous_seconds` columns, with individual `--include-*` flags and inclusion in `--columns=all`.
+- Computed intervals from the tempo map, including ramps, independently of export offsets and timestamp rounding. Unknown first/last intervals remain blank in tables and `null` in JSON.
+- Shared raw XML timing collection with Project Manifest so inventory counts no longer require a separate full-file pass.
+- Expanded maintainer documentation and regression coverage for timing, parser ownership, export contracts, and endpoint behavior.
+- Added creator-metadata smoke coverage through Live 12.4.17; the canonical fixture remains a set saved by an earlier Live release.
 
 ### 2026.06.15
 
@@ -392,6 +400,25 @@ Available columns are:
 - `time_signature_section_start`: the song position where the current time signature began.
 - `locator_id`: the Ableton locator ID.
 - `track_number`: sequential track number after sorting locators by time.
+- `duration_seconds`: tempo-aware seconds until the next locator.
+- `next_locator`: the next locator's exported label, including any `--strip-keys` cleanup.
+- `since_previous_seconds`: tempo-aware seconds since the previous locator.
+
+The interval columns use exact elapsed seconds from the tempo map, including
+tempo ramps. They are independent of normalization, user offsets, and displayed
+timestamp rounding. Locators are sorted chronologically; locators at the same
+time retain their source order and have a zero-second interval between them.
+The last locator has no known duration or next label, and the first has no
+previous interval. These unavailable values are blank in TSV, CSV, and Markdown,
+and `null` in JSON. The final duration is not inferred from the end of the song.
+
+```bash
+python3 src/extract_locators.py song.als --columns=time,label,duration_seconds,next_locator,since_previous_seconds --json=sections.json
+python3 src/extract_locators.py song.als --include-duration-seconds --include-next-locator --include-since-previous-seconds
+```
+
+`--columns=all` and `--all-columns` include the interval columns. The default
+two-column export remains `time,label`.
 
 Use `--track-number-offset` when exporting `track_number`:
 

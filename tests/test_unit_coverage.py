@@ -1,4 +1,19 @@
-"""Focused unit tests for helper branches behind the public CLI workflows."""
+"""
+Focused unit tests for helper branches behind the public CLI workflows.
+
+These tests complement test_cli_validation.py's real-ALS subprocess runs.
+They build small records or binary/XML fragments so a failure identifies a
+specific helper contract, fallback, or I/O error boundary. The tests import
+production modules from src directly; they do not launch or control Live.
+
+Read the classes in pipeline order: shared CLI/value helpers, raw timeline
+and serializers, locator exports, manifest/health records, then semantic
+diff and audit composition. Fixtures intentionally include incomplete,
+contradictory, or unavailable data that normal happy-path sets may not expose.
+Patches are scoped with context managers so altered filesystem/CLI behavior
+cannot leak into later tests. The broad I/O matrix at the end verifies the
+public exception types without requiring real permission changes.
+"""
 
 import argparse
 import gzip
@@ -16,6 +31,9 @@ import xml.etree.ElementTree as ET
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
+# Production scripts import sibling modules by their script-level names.
+# Prepending src reproduces that import layout without packaging or installing
+# the toolkit. Keep the noqa directives below: imports follow this path setup.
 sys.path.insert(0, str(SRC_DIR))
 
 import audit_project  # noqa: E402
@@ -27,7 +45,13 @@ import extract_timeline  # noqa: E402
 
 
 class TtyStream(io.StringIO):
-    """String stream that behaves like an interactive terminal."""
+    """
+    String stream that behaves like an interactive terminal.
+
+    StringIO normally has no terminal capabilities, which would bypass
+    color branches. This in-memory stream supplies only the capability being
+    tested; it does not need an actual terminal, shell, or system color setting.
+    """
 
     def isatty(self):
         """Report terminal support for color-helper tests."""
@@ -35,9 +59,24 @@ class TtyStream(io.StringIO):
 
 
 class HelperCoverageTests(unittest.TestCase):
-    """Exercise small helper branches that are awkward through CLI fixtures."""
+    """
+    Exercise small helper branches that are awkward through CLI fixtures.
+
+    The six session-file CLIs carry similar report and argument helpers.
+    Testing their common expectations side by side prevents drift in exit
+    codes, path handling, and numeric fallback behavior without assuming
+    that their underlying record types or formatting are interchangeable.
+    """
 
     def test_color_helpers_emit_ansi_for_tty_streams(self):
+        """
+        Protect terminal color output across every session-file CLI.
+
+        Force a TTY-capable stream and clear NO_COLOR only inside a restored
+        patch scope. Checking bold, foreground, and reset codes distinguishes
+        complete color wrapping from a partial escape sequence; the report
+        assertion also exercises the helper through its normal caller.
+        """
         modules = (
             audit_project,
             check_project_health,
@@ -71,6 +110,17 @@ class HelperCoverageTests(unittest.TestCase):
                 self.assertIn("complete", stream.getvalue())
 
     def test_argument_parser_error_paths(self):
+        """
+        Keep invalid options on the conventional usage-error exit path.
+
+        Each argv vector violates one numeric range, choice, or incompatible
+        option contract before any ALS read is needed. Patching sys.argv and
+        stderr isolates parser behavior. Exit code 2 plus a specific diagnostic
+        separates intentional validation from an arbitrary runtime exception.
+        """
+        # Each tuple carries one intentionally invalid request and its diagnostic
+        # oracle. Do not replace these with arbitrary invalid strings: range guards,
+        # argparse choices, and incompatible options exercise different exits.
         parser_cases = (
             (
                 extract_locators,
@@ -142,6 +192,15 @@ class HelperCoverageTests(unittest.TestCase):
                 self.assertIn(message, stderr.getvalue())
 
     def test_shared_path_and_value_helpers(self):
+        """
+        Preserve default output naming and tolerant display conversions.
+
+        Absolute and relative paths must keep their distinct resolution rules.
+        Missing/blank values, multiline labels, and device-tag spelling cover
+        fallbacks that affect human reports rather than timing math. The tiny
+        ElementTree fragment verifies that a missing direct child returns the
+        requested fallback instead of borrowing an unrelated descendant.
+        """
         absolute_path = Path(tempfile.gettempdir()) / "song.als"
 
         self.assertEqual(extract_locators.user_path(absolute_path), absolute_path)
@@ -192,6 +251,15 @@ class HelperCoverageTests(unittest.TestCase):
         )
 
     def test_numeric_and_time_helpers_cover_error_branches(self):
+        """
+        Distinguish absent metadata, corrupt values, and display boundaries.
+
+        Absent numeric attributes use defaults, but malformed present text must
+        raise a tool-specific error. Reversed beat bounds, rounded clock carries,
+        unknown scales, missing sample grids, and mixed bit depths exercise the
+        fallback branches whose visible results can otherwise look plausible
+        while conveying the wrong evidence or units.
+        """
         with self.assertRaises(extract_locators.LocatorToolError):
             extract_locators.require_positive_bpm(0, "tempo")
         self.assertEqual(extract_locators.float_value(None, 1.5, "value"), 1.5)
@@ -241,10 +309,28 @@ class HelperCoverageTests(unittest.TestCase):
 
 
 class TimelineCoverageTests(unittest.TestCase):
-    """Cover timeline branches that do not need a large ALS fixture."""
+    """
+    Cover timeline branches that do not need a large ALS fixture.
+
+    Synthetic raw records separate event construction from XML parsing.
+    Small file-backed fixtures separately cover parsing/media enrichment,
+    so a serializer or event-family regression does not require inspecting
+    hundreds of unrelated nodes from the canonical full-set fixture.
+    """
 
     def timeline_raw_data(self):
-        """Return synthetic raw timeline data with every event family represented."""
+        """
+        Return synthetic raw timeline data with every event family represented.
+
+        Tempo first ramps and then stays flat, and the meter changes after
+        six quarter notes. Clips cover known/unknown endpoints, unknown scale
+        IDs, disabled scale mode, and conflicting media rates/bit depths. Those
+        contrasts make metadata provenance and optional-row assertions meaningful
+        without implying that any source media actually exists at the paths.
+        """
+        # The first two tempo points form a ramp; the next pair is flat.
+        # Different source rates make automatic global sample-grid selection ambiguous,
+        # while an explicit user rate can still make every event's sample index usable.
         return extract_timeline.TimelineRawData(
             tempo_events=(
                 extract_timeline.TempoEvent(0.0, 100.0),
@@ -297,6 +383,15 @@ class TimelineCoverageTests(unittest.TestCase):
         )
 
     def test_extract_timeline_builds_all_event_families(self):
+        """
+        Protect event construction independently of serialized XML details.
+
+        Substitute the deliberately mixed raw fixture, request every event
+        family and a beat grid, and supply a target sample rate. Family presence
+        checks catch dropped builder calls. Metadata assertions prove that the
+        user-selected grid rate coexists with conflicting detected source rates
+        and bit depths instead of erasing their provenance.
+        """
         raw_data = self.timeline_raw_data()
 
         with patch.object(extract_timeline, "parse_als_timeline_data", return_value=raw_data):
@@ -328,6 +423,15 @@ class TimelineCoverageTests(unittest.TestCase):
         self.assertEqual(metadata.bit_depth_source, "mixed_audio_files")
 
     def test_timeline_serializers_cover_all_columns(self):
+        """
+        Keep the selected-column schema usable in both TSV and JSON.
+
+        The populated clip-end event supplies every optional field; the loop
+        therefore exercises actual serializer cases rather than only blank
+        fallbacks. A later None duration checks JSON null explicitly. Temporary
+        exports cover header omission and compact JSON, while the integer-ID
+        assertion protects JSON's intentional numeric coercion of digit IDs.
+        """
         event = extract_timeline.TimelineEvent(
             event_type="clip_end",
             beat=2.5,
@@ -369,6 +473,9 @@ class TimelineCoverageTests(unittest.TestCase):
             self.assertIsNotNone(extract_timeline.tsv_value(event, column, 3))
             self.assertIsNotNone(extract_timeline.json_value(event, column, 3))
 
+        # A populated row proves every named serializer branch works; now make
+        # one field unavailable to verify that JSON represents unknown duration as
+        # null instead of a fabricated zero or empty numeric string.
         event.duration_seconds = None
         self.assertIsNone(extract_timeline.json_value(event, "duration_seconds", 3))
         with self.assertRaises(extract_timeline.TimelineToolError):
@@ -407,6 +514,15 @@ class TimelineCoverageTests(unittest.TestCase):
             )
 
     def test_timeline_list_parsers_and_parse_options(self):
+        """
+        Protect selection precedence, normalization, and lightweight parsing.
+
+        Default expansion, aliases, repeated names, and empty tokens must keep
+        stable ordered selections; entirely invalid/empty requests must fail.
+        The explicit end/rate overrides remove reasons to collect clips for a
+        tempo-only export. Repeated timing positions prove last-source-event
+        wins, while mixed rates remain ambiguous without a user override.
+        """
         self.assertEqual(
             extract_timeline.parse_column_list("default,time,seconds,,"),
             extract_timeline.DEFAULT_COLUMNS,
@@ -425,6 +541,9 @@ class TimelineCoverageTests(unittest.TestCase):
         with self.assertRaises(extract_timeline.TimelineToolError):
             extract_timeline.parse_event_type_list("bad")
 
+        # Supplying end and sample-rate overrides removes indirect reasons to
+        # read clips. This assertion protects the cheap parse path, not just the
+        # absence of clip-start/clip-end rows in the selected event family list.
         no_clip_options = extract_timeline.build_parse_options(
             event_types=("tempo",),
             columns=("wall_time",),
@@ -501,6 +620,16 @@ class TimelineCoverageTests(unittest.TestCase):
         )
 
     def test_timeline_audio_metadata_readers(self):
+        """
+        Decode header facts without requiring valid playable audio payloads.
+
+        The binary fragments contain exactly the fields these readers inspect:
+        WAV fmt, AIFF COMM with extended-float rate, and packed FLAC STREAMINFO.
+        Odd-length JUNK chunks test alignment. Truncation, unknown signatures,
+        and inaccessible files must yield no metadata rather than guessed rates.
+        Disk-backed dispatch tests distinguish format selection from the direct
+        in-memory chunk-reader tests.
+        """
         wav_payload = b"".join(
             (
                 b"RIFF",
@@ -511,6 +640,9 @@ class TimelineCoverageTests(unittest.TestCase):
                 struct.pack("<HHIIHH", 1, 2, 48_000, 192_000, 4, 24),
             )
         )
+        # A one-byte JUNK payload requires an additional pad byte before fmt.
+        # Without honoring that alignment, the reader would parse the next chunk ID
+        # and size at the wrong byte offset despite a recognizable WAVE signature.
         odd_prefixed_wav = b"RIFF\x00\x00\x00\x00WAVEJUNK\x01\x00\x00\x00x\x00" + wav_payload[12:]
         aiff_rate = (16398).to_bytes(2, "big") + (44_100 << 48).to_bytes(8, "big")
         aiff_payload = b"FORM\x00\x00\x00\x26AIFFCOMM\x00\x00\x00\x12" + struct.pack(
@@ -523,6 +655,9 @@ class TimelineCoverageTests(unittest.TestCase):
             b"FORM\x00\x00\x00\x31AIFFJUNK\x00\x00\x00\x01x\x00"
             + aiff_payload[12:]
         )
+        # Only the header bitfields used by the metadata reader are populated.
+        # This is deliberately not a full playable FLAC file; the oracle is extraction
+        # of the 20-bit rate and five-bit stored depth-minus-one fields.
         packed = (48_000 << 44) | ((24 - 1) << 36)
         flac_payload = b"fLaC" + bytes([0x80]) + (18).to_bytes(3, "big")
         flac_payload += b"\x00" * 10 + packed.to_bytes(8, "big")
@@ -591,6 +726,16 @@ class TimelineCoverageTests(unittest.TestCase):
                 self.assertEqual(extract_timeline.read_audio_file_metadata(wav_path), {})
 
     def test_timeline_parses_plain_xml_and_media_options(self):
+        """
+        Keep XML collection and optional media-header work independently gated.
+
+        The set is plain XML despite its .als suffix and points to a tiny WAV
+        by relative path. With media collection off, the reference stays absent;
+        with it on, path and bit depth become available. Default raw-parser
+        options still preserve creator metadata. The final run call verifies
+        that a narrow locator export can write optional compact JSON from the
+        same raw set without enabling unrelated output columns.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             plain_als = temp_path / "plain.als"
@@ -637,6 +782,9 @@ class TimelineCoverageTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            # Both parses see identical XML. Only option flags differ, so changes in
+            # path/depth metadata below isolate optional collection and header inspection
+            # rather than fixture content or whether the .als extension implies gzip.
             raw_without_media = extract_timeline.parse_als_timeline_data(
                 plain_als,
                 parse_options=extract_timeline.TimelineParseOptions(
@@ -686,6 +834,14 @@ class TimelineCoverageTests(unittest.TestCase):
             self.assertTrue(timeline_json.exists())
 
     def test_timeline_read_error_branches(self):
+        """
+        Translate file, gzip, and XML read failures into TimelineToolError.
+
+        Magic gzip bytes followed by invalid content distinguish decompression
+        failure from malformed plain XML. Patched open calls cover permission
+        and generic I/O errors without changing actual host file permissions.
+        All cases must use the same public exception family consumed by main.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             corrupt_gzip = temp_path / "corrupt.als"
@@ -706,10 +862,23 @@ class TimelineCoverageTests(unittest.TestCase):
 
 
 class LocatorCoverageTests(unittest.TestCase):
-    """Cover locator helper branches outside the golden CLI fixtures."""
+    """
+    Cover locator helper branches outside the golden CLI fixtures.
+
+    Golden CLI fixtures protect precise exported bytes elsewhere. These
+    checks target optional serializer branches, older wrapper APIs, column
+    selection precedence, and failure reporting with minimal independent data.
+    """
 
     def locator_row(self):
-        """Return one representative locator row for serializer helper tests."""
+        """
+        Return one representative locator row for serializer helper tests.
+
+        The nonnumeric ID exercises text preservation in JSON. A pipe and
+        newline in the name exercise output escaping, while explicit interval
+        values ensure every optional column has real data rather than silently
+        passing through the unknown-endpoint path.
+        """
         return extract_locators.LocatorExportRow(
             output_seconds=62.5,
             name="Artist | Track\nName",
@@ -723,9 +892,21 @@ class LocatorCoverageTests(unittest.TestCase):
             bar_number=5,
             time_signature_section_start="1.1.1",
             track_number=3,
+            duration_seconds=10.25,
+            next_locator="Next Track",
+            since_previous_seconds=5.5,
         )
 
     def test_locator_serializers_and_column_parsers(self):
+        """
+        Protect all locator fields and explicit all-column precedence.
+
+        The representative row has values for every column, including intervals.
+        Unknown columns must fail in serializers and selection normalization.
+        Ordered expansion/deduplication keeps aliases from adding extra fields;
+        all_columns must override a narrower explicit list while include flags
+        remain available to append optional fields in normal CLI use.
+        """
         row = self.locator_row()
 
         for column in extract_locators.ALL_TSV_COLUMNS:
@@ -760,6 +941,15 @@ class LocatorCoverageTests(unittest.TestCase):
         )
 
     def test_locator_timing_and_midi_edge_helpers(self):
+        """
+        Keep timing boundaries and MIDI encoding rules explicit.
+
+        Clock rounding must carry into the next minute, and REAPER timestamps
+        must retain hours. Unsupported MIDI denominators fail instead of emitting
+        an invalid exponent. Empty maps, duplicate automation positions, meter
+        section changes, constant-tempo extension, and duplicate lookup points
+        protect normalization and lookup contracts separately from file parsing.
+        """
         self.assertEqual(extract_locators.format_timestamp(59.9999, 3), "01:00.000")
         self.assertEqual(extract_locators.format_reaper_time(3661.25), "1:01:01.250")
         with self.assertRaises(extract_locators.LocatorToolError):
@@ -799,6 +989,15 @@ class LocatorCoverageTests(unittest.TestCase):
         self.assertEqual(tempo_lookup(4), 150)
 
     def test_locator_plain_xml_and_no_locator_result(self):
+        """
+        Preserve plain-XML input, wrapper compatibility, and empty-set reporting.
+
+        The first file contains one key-prefixed marker at a nonzero beat.
+        New row extraction can strip its prefix while the older tuple wrapper
+        preserves the source label by default. Replacing the file with a locator-
+        free set must produce the distinct no-locators status, not a read error.
+        The final compact JSON check covers that optional formatting path.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             als_path = Path(temp_dir) / "empty.als"
             als_path.write_text(
@@ -857,6 +1056,9 @@ class LocatorCoverageTests(unittest.TestCase):
                 "(C) Marker",
             )
 
+            # Reuse the temporary input path with a locator-free payload. The earlier
+            # output files need not be deleted: the no-locators status is determined by
+            # the input rows, not by leftover export presence.
             empty_als = Path(temp_dir) / "empty.als"
             empty_als.write_text(
                 """
@@ -882,6 +1084,14 @@ class LocatorCoverageTests(unittest.TestCase):
             self.assertTrue(compact_json.read_text(encoding="utf-8").startswith("{"))
 
     def test_locator_read_error_branches(self):
+        """
+        Keep locator read errors within the CLI's public exception boundary.
+
+        Permission and generic I/O failures are injected at Path.open. Separate
+        corrupt-gzip and incomplete-XML files exercise different decoding stages
+        with real bytes. Both should surface LocatorToolError rather than raw
+        library exceptions that bypass the command's friendly report handler.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             corrupt_gzip = temp_path / "corrupt.als"
@@ -902,10 +1112,26 @@ class LocatorCoverageTests(unittest.TestCase):
 
 
 class ManifestAndHealthCoverageTests(unittest.TestCase):
-    """Cover manifest and health branches using synthetic records."""
+    """
+    Cover manifest and health branches using synthetic records.
+
+    ElementTree fragments exercise local ancestry rules, while manually
+    assembled dataclasses make each health category's evidence explicit.
+    Neither test layer instantiates plug-ins or checks that a file is usable
+    audio; filesystem existence and serialized metadata are the intended facts.
+    """
 
     def sample_manifest(self, temp_path):
-        """Build a project manifest with every health-finding category."""
+        """
+        Build a project manifest with every health-finding category.
+
+        The empty track name, disabled frozen audio clip, missing/outside
+        sample, overlong existing path, conflicting rates, unavailable preset,
+        and disabled placeholder plug-in are independent warning/critical inputs.
+        All flags use the parser's normalized string forms ("true"/"false"),
+        which differ from the booleans used for filesystem existence. This is a
+        fixture for finding construction, not a realistic healthy Live project.
+        """
         manifest = extract_project_manifest.ProjectManifest(
             source_file=str(temp_path / "song.als"),
             ableton_creator="Ableton Live Test",
@@ -982,6 +1208,16 @@ class ManifestAndHealthCoverageTests(unittest.TestCase):
         return manifest
 
     def test_manifest_asset_helpers_cover_classification_and_dedupe(self):
+        """
+        Protect file-reference identity, optional references, and portability facts.
+
+        The temporary media file is only existence evidence. Repeated absolute/
+        relative candidates must not duplicate it. Sample references can retain
+        CRC-only identity, while empty references must be omitted. Repeated
+        sample/asset occurrences increase usage without creating extra unique
+        records; an existing local path also establishes inside-project status.
+        A later incoming reference may fill a previously unresolved shared asset.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             als_path = temp_path / "song.als"
@@ -1032,6 +1268,9 @@ class ManifestAndHealthCoverageTests(unittest.TestCase):
                 "file_reference",
             )
 
+            # CRC-only SampleRef carries useful identity even without a path.
+            # An ordinary FileRef needs a path, and a fully empty SampleRef has no
+            # usable evidence. The parent map makes that contextual distinction explicit.
             empty_ref = ET.fromstring("<FileRef />")
             sample_ref_parent = ET.fromstring(
                 "<SampleRef><FileRef><OriginalCrc Value='123' /></FileRef></SampleRef>"
@@ -1098,6 +1337,9 @@ class ManifestAndHealthCoverageTests(unittest.TestCase):
                 name="Clip",
                 relative_path="media.wav",
             )
+            # Two occurrences of one source must aggregate usage while preserving
+            # one unique identity and one resolved existence result. This is reference
+            # counting in the manifest, not two separate media files.
             samples = {}
             extract_project_manifest.update_sample_manifest(samples, clip, als_path)
             extract_project_manifest.update_sample_manifest(samples, clip, als_path)
@@ -1123,6 +1365,9 @@ class ManifestAndHealthCoverageTests(unittest.TestCase):
             extract_project_manifest.resolve_asset_record(empty_asset, als_path)
             self.assertEqual(empty_asset.resolved_path, "")
 
+            # The first shared record lacks resolution facts. A later occurrence
+            # can enrich it without discarding prior identity or usage information;
+            # this protects merge behavior independently from initial path resolution.
             existing_asset = extract_project_manifest.AssetRecord(
                 key="shared",
                 asset_type="sample",
@@ -1144,6 +1389,15 @@ class ManifestAndHealthCoverageTests(unittest.TestCase):
             self.assertEqual(assets["shared"].resolved_path, str(media_path))
 
     def test_manifest_xml_helpers_cover_devices_and_clip_area(self):
+        """
+        Separate device fallbacks and freeze/main clip ancestry.
+
+        A named VST3 device lacking manufacturer metadata must stay Unknown,
+        whereas a native device gets Ableton. An empty plug-in description must
+        not become invented plug-in information. Parent maps distinguish frozen
+        and main sequencer clips, and a combined track proves those classifications
+        feed disabled/MIDI counts and audio-only sample updates correctly.
+        """
         plugin_device = ET.fromstring(
             """
             <Vst3PluginDevice Id="5">
@@ -1195,6 +1449,9 @@ class ManifestAndHealthCoverageTests(unittest.TestCase):
         )
         self.assertEqual(extract_project_manifest.clip_area(main_parent, {}), "")
 
+        # The frozen audio clip is disabled and has only CRC identity; the main
+        # clip is MIDI. That combination distinguishes general clip counts from
+        # sample-manifest updates, which only audio source references can contribute.
         parsed_track = ET.fromstring(
             """
             <AudioTrack Id="1">
@@ -1225,6 +1482,14 @@ class ManifestAndHealthCoverageTests(unittest.TestCase):
         self.assertEqual(len(sample_updates), 1)
 
     def test_manifest_streaming_and_read_error_branches(self):
+        """
+        Retain PreHear file references outside ordinary parsed track subtrees.
+
+        The tiny set contains only a PreHearTrack SampleRef, so discovering its
+        asset cannot accidentally succeed through the top-level track parser.
+        The same test covers the manifest reader's filesystem, gzip, and XML
+        error wrappers with isolated failures and real malformed bytes.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             als_path = temp_path / "prehear.als"
@@ -1268,6 +1533,16 @@ class ManifestAndHealthCoverageTests(unittest.TestCase):
                 extract_project_manifest.parse_project_manifest(bad_xml)
 
     def test_health_helpers_cover_every_finding_category(self):
+        """
+        Protect health findings and their independent failure thresholds.
+
+        The composite manifest supplies each warning/critical input deliberately.
+        Category checks guard against accidentally dropping rules. Status/color
+        checks verify aggregation, while none/critical/warning/any assertions
+        keep process gating distinct from the report's factual severities.
+        Smaller fixtures below exercise label-only long paths, no samples,
+        relative resolution, and an empty human-readable report.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             manifest = self.sample_manifest(temp_path)
@@ -1300,6 +1575,9 @@ class ManifestAndHealthCoverageTests(unittest.TestCase):
             self.assertEqual(check_project_health.exit_code_for(findings, "warning"), 1)
             self.assertEqual(check_project_health.exit_code_for(findings, "any"), 1)
 
+            # A long CRC becomes the fallback label when no path is available.
+            # This reaches the label-length warning branch without requiring a filesystem
+            # path longer than the host can safely create.
             empty_findings = check_project_health.build_health_findings(
                 extract_project_manifest.ProjectManifest(
                     str(temp_path / "empty.als"),
@@ -1351,9 +1629,25 @@ class ManifestAndHealthCoverageTests(unittest.TestCase):
 
 
 class SemanticDiffAndAuditCoverageTests(unittest.TestCase):
-    """Cover semantic diff and audit helper branches."""
+    """
+    Cover semantic diff and audit helper branches.
+
+    Small snapshots model the diff's string signatures independently of
+    XML parsing. Audit tests then verify how semantic differences and health
+    severity combine into display status and process exit decisions. Those
+    are separate contracts: a useful report can describe review-worthy data
+    while returning success unless a configured gate requires failure.
+    """
 
     def test_semantic_diff_helpers_cover_summary_and_markdown_branches(self):
+        """
+        Report count changes separately from signature additions/removals.
+
+        The minimal snapshots change one summary metric and replace track A
+        with B. Assertions require both removed and added signatures, not just
+        a different status. Pipe escaping keeps Markdown tables well formed;
+        JSON and Markdown writers must carry the same semantic result.
+        """
         before = {
             "summary": {"track_count": 1},
             "tracks": ["A"],
@@ -1422,6 +1716,15 @@ class SemanticDiffAndAuditCoverageTests(unittest.TestCase):
             )
 
     def test_audit_helpers_cover_status_summary_and_markdown_branches(self):
+        """
+        Preserve audit severity precedence and compact diff arithmetic.
+
+        A critical health status wins; otherwise semantic differences request
+        review ahead of ordinary warnings. Compact summaries count signature
+        changes separately from summary metrics. A real payload then passes
+        through both report writers, whose review status must agree with the
+        status helper rather than being recomputed differently at serialization.
+        """
         health_report = {
             "status": "warning",
             "finding_counts": {"critical": 0, "warning": 1, "info": 0},
@@ -1492,6 +1795,14 @@ class SemanticDiffAndAuditCoverageTests(unittest.TestCase):
             )
 
     def test_audit_run_fail_on_diff_overrides_healthy_status(self):
+        """
+        Gate an otherwise healthy audit when the baseline meaning changed.
+
+        The patches isolate run's orchestration: no XML parsing, health scan,
+        or real bundle output is required. Before/after snapshots differ only
+        in track count/signature. A healthy finding set alone would succeed;
+        exit code 1 therefore proves fail_on_diff applies an independent gate.
+        """
         args = argparse.Namespace(
             als_path="after.als",
             before="before.als",
@@ -1518,6 +1829,9 @@ class SemanticDiffAndAuditCoverageTests(unittest.TestCase):
             "tracks": ["B"],
         }
 
+        # Patch downstream work, not the gate under test. Empty findings make
+        # health succeed, while the supplied snapshots still produce a semantic diff.
+        # If the result is failure, it must come from fail_on_diff's explicit override.
         with patch.object(audit_project, "parse_project_manifest", return_value=manifest), patch.object(
             audit_project,
             "build_health_findings",
@@ -1548,6 +1862,16 @@ class SemanticDiffAndAuditCoverageTests(unittest.TestCase):
         self.assertEqual(result["exit_code"], 1)
 
     def test_write_error_branches_raise_user_facing_errors(self):
+        """
+        Keep every export writer inside its documented I/O error boundary.
+
+        Small valid records let writers reach filesystem calls without needing
+        a full project. Each matrix entry supplies the function's real required
+        arguments and expected tool exception. Permission and generic I/O
+        errors are injected separately. Markdown uses write_text while other
+        writers use open, so both families need their own patch matrix; directory
+        creation/preflight errors are tested separately at the end.
+        """
         event = extract_timeline.TimelineEvent(
             event_type="tempo",
             beat=0.0,
@@ -1615,6 +1939,10 @@ class SemanticDiffAndAuditCoverageTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
+            # The records above satisfy each writer's formatting contract so an
+            # injected open error is reached. Keep tool-specific exception expectations:
+            # manifest/health/diff/audit share ProjectManifestError, while locator and
+            # timeline CLIs own their separate error types.
             open_error_cases = (
                 (
                     extract_locators.write_tsv,
@@ -1750,6 +2078,9 @@ class SemanticDiffAndAuditCoverageTests(unittest.TestCase):
                         with self.assertRaises(error_type):
                             func(*args, **kwargs)
 
+            # These Markdown paths call Path.write_text rather than opening a stream
+            # explicitly. Patching only Path.open in the preceding matrix would miss the
+            # intended boundary and could produce false confidence in error coverage.
             write_text_error_cases = (
                 (
                     extract_project_manifest.write_markdown_report,

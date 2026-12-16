@@ -1,6 +1,6 @@
 {
   "generated_by": "extract_locators.py",
-  "version": "2026.05.17",
+  "version": "2026.12.16",
   "source_file": "/Users/evan/git/ableton-live-tools/examples/validation/RYM_2026-03.als",
   "columns": [
     "time",
@@ -13,6 +13,9 @@
     "absolute_beats",
     "bar_number",
     "time_signature_section_start",
+    "duration_seconds",
+    "next_locator",
+    "since_previous_seconds",
     "locator_id",
     "track_number"
   ],
@@ -28,6 +31,9 @@
       "absolute_beats": 0.0,
       "bar_number": 1,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 73.125,
+      "next_locator": "Sirvo - Dopamine",
+      "since_previous_seconds": null,
       "locator_id": 1,
       "track_number": 1
     },
@@ -42,6 +48,9 @@
       "absolute_beats": 156.0,
       "bar_number": 40,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 73.081,
+      "next_locator": "Diplo & Jem Cooke & Local Singles - LIft Me Up",
+      "since_previous_seconds": 73.125,
       "locator_id": 2,
       "track_number": 2
     },
@@ -56,6 +65,9 @@
       "absolute_beats": 312.0,
       "bar_number": 79,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 70.698,
+      "next_locator": "Chambord - Vogue",
+      "since_previous_seconds": 73.081,
       "locator_id": 3,
       "track_number": 3
     },
@@ -70,6 +82,9 @@
       "absolute_beats": 464.0,
       "bar_number": 117,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 89.302,
+      "next_locator": "Marc Mosca - Sex Pills",
+      "since_previous_seconds": 70.698,
       "locator_id": 4,
       "track_number": 4
     },
@@ -84,6 +99,9 @@
       "absolute_beats": 656.0,
       "bar_number": 165,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 44.651,
+      "next_locator": "Öwnboss & FAST BOY - Left & Right",
+      "since_previous_seconds": 89.302,
       "locator_id": 5,
       "track_number": 5
     },
@@ -98,6 +116,9 @@
       "absolute_beats": 752.0,
       "bar_number": 189,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 81.86,
+      "next_locator": "DALEXO - Highs & Lows",
+      "since_previous_seconds": 44.651,
       "locator_id": 6,
       "track_number": 6
     },
@@ -112,6 +133,9 @@
       "absolute_beats": 928.0,
       "bar_number": 233,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 74.419,
+      "next_locator": "Ernyst & Jonathan Baily - You Don't Love Me",
+      "since_previous_seconds": 81.86,
       "locator_id": 0,
       "track_number": 7
     },
@@ -126,6 +150,9 @@
       "absolute_beats": 1088.0,
       "bar_number": 273,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 59.535,
+      "next_locator": "Mauro Venti & David LeSal - Chain Reaction",
+      "since_previous_seconds": 74.419,
       "locator_id": 7,
       "track_number": 8
     },
@@ -140,6 +167,9 @@
       "absolute_beats": 1216.0,
       "bar_number": 305,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 59.535,
+      "next_locator": "SICK INDIVIDUALS - Move It Down",
+      "since_previous_seconds": 59.535,
       "locator_id": 8,
       "track_number": 9
     },
@@ -154,6 +184,9 @@
       "absolute_beats": 1344.0,
       "bar_number": 337,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 59.535,
+      "next_locator": "Chaney - Love Again",
+      "since_previous_seconds": 59.535,
       "locator_id": 10,
       "track_number": 10
     },
@@ -168,6 +201,9 @@
       "absolute_beats": 1472.0,
       "bar_number": 369,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 44.651,
+      "next_locator": "Alesso & Sacha - Destiny (HILLS Remix)",
+      "since_previous_seconds": 59.535,
       "locator_id": 9,
       "track_number": 11
     },
@@ -182,6 +218,9 @@
       "absolute_beats": 1568.0,
       "bar_number": 393,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 66.977,
+      "next_locator": "Melsen - What I Feel",
+      "since_previous_seconds": 44.651,
       "locator_id": 11,
       "track_number": 12
     },
@@ -196,6 +235,9 @@
       "absolute_beats": 1712.0,
       "bar_number": 429,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 43.96,
+      "next_locator": "Lyle M - Love Is Enough",
+      "since_previous_seconds": 66.977,
       "locator_id": 22,
       "track_number": 13
     },
@@ -210,6 +252,9 @@
       "absolute_beats": 1807.0,
       "bar_number": 452,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 59.538,
+      "next_locator": "Kinky Sound & KOCHETOV - Keep On",
+      "since_previous_seconds": 43.96,
       "locator_id": 21,
       "track_number": 14
     },
@@ -224,6 +269,9 @@
       "absolute_beats": 1936.0,
       "bar_number": 485,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 59.077,
+      "next_locator": "GhostMasters - House Music Is Truth",
+      "since_previous_seconds": 59.538,
       "locator_id": 20,
       "track_number": 15
     },
@@ -238,6 +286,9 @@
       "absolute_beats": 2064.0,
       "bar_number": 517,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 70.154,
+      "next_locator": "Mau P - neck",
+      "since_previous_seconds": 59.077,
       "locator_id": 19,
       "track_number": 16
     },
@@ -252,6 +303,9 @@
       "absolute_beats": 2216.0,
       "bar_number": 555,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 40.615,
+      "next_locator": "Dylan McPhee - Come In Closer",
+      "since_previous_seconds": 70.154,
       "locator_id": 18,
       "track_number": 17
     },
@@ -266,6 +320,9 @@
       "absolute_beats": 2304.0,
       "bar_number": 577,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 59.077,
+      "next_locator": "HILLS & WELKER - Swagger",
+      "since_previous_seconds": 40.615,
       "locator_id": 17,
       "track_number": 18
     },
@@ -280,6 +337,9 @@
       "absolute_beats": 2432.0,
       "bar_number": 609,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 28.624,
+      "next_locator": "Adri Block - Thinking Of You",
+      "since_previous_seconds": 59.077,
       "locator_id": 16,
       "track_number": 19
     },
@@ -294,6 +354,9 @@
       "absolute_beats": 2494.25,
       "bar_number": 624,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 74.084,
+      "next_locator": "Barone & LVGA - No One Else",
+      "since_previous_seconds": 28.624,
       "locator_id": 15,
       "track_number": 20
     },
@@ -308,6 +371,9 @@
       "absolute_beats": 2656.0,
       "bar_number": 665,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 29.313,
+      "next_locator": "Dombresky - IRLY",
+      "since_previous_seconds": 74.084,
       "locator_id": 14,
       "track_number": 21
     },
@@ -322,6 +388,9 @@
       "absolute_beats": 2720.0,
       "bar_number": 681,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 43.969,
+      "next_locator": "Icarus & Baobei - Dopamine",
+      "since_previous_seconds": 29.313,
       "locator_id": 13,
       "track_number": 22
     },
@@ -336,6 +405,9 @@
       "absolute_beats": 2816.0,
       "bar_number": 705,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 73.282,
+      "next_locator": "Ghostbusterz - Too Many Broken Hearts",
+      "since_previous_seconds": 43.969,
       "locator_id": 12,
       "track_number": 23
     },
@@ -350,6 +422,9 @@
       "absolute_beats": 2976.0,
       "bar_number": 745,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 87.939,
+      "next_locator": "Boy At The Beach & Johannes Jungleson - Breathe Out",
+      "since_previous_seconds": 73.282,
       "locator_id": 23,
       "track_number": 24
     },
@@ -364,6 +439,9 @@
       "absolute_beats": 3168.0,
       "bar_number": 793,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 43.969,
+      "next_locator": "GYSNOIZE - This Could Be The Last Night",
+      "since_previous_seconds": 87.939,
       "locator_id": 24,
       "track_number": 25
     },
@@ -378,6 +456,9 @@
       "absolute_beats": 3264.0,
       "bar_number": 817,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 76.947,
+      "next_locator": "Paul VHR - Enormorado",
+      "since_previous_seconds": 43.969,
       "locator_id": 25,
       "track_number": 26
     },
@@ -392,6 +473,9 @@
       "absolute_beats": 3432.0,
       "bar_number": 859,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 73.282,
+      "next_locator": "Lucas & Steve - Retro",
+      "since_previous_seconds": 76.947,
       "locator_id": 26,
       "track_number": 27
     },
@@ -406,6 +490,9 @@
       "absolute_beats": 3592.0,
       "bar_number": 899,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 43.053,
+      "next_locator": "Becky Hill - Last Time (Biscits Remix)",
+      "since_previous_seconds": 73.282,
       "locator_id": 27,
       "track_number": 28
     },
@@ -420,6 +507,9 @@
       "absolute_beats": 3686.0,
       "bar_number": 922,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 44.885,
+      "next_locator": "Carma & James Carter - 2 Days",
+      "since_previous_seconds": 43.053,
       "locator_id": 28,
       "track_number": 29
     },
@@ -434,6 +524,9 @@
       "absolute_beats": 3784.0,
       "bar_number": 947,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 43.969,
+      "next_locator": "Kamino & Kyra Mastro - Tension",
+      "since_previous_seconds": 44.885,
       "locator_id": 29,
       "track_number": 30
     },
@@ -448,6 +541,9 @@
       "absolute_beats": 3880.0,
       "bar_number": 971,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 43.969,
+      "next_locator": "ACRAZE & Joey Valence & Brae - Heard It Like This (Live Remix vs CID & Taylr Renee - Fancy $hit)",
+      "since_previous_seconds": 43.969,
       "locator_id": 30,
       "track_number": 31
     },
@@ -462,6 +558,9 @@
       "absolute_beats": 3976.0,
       "bar_number": 995,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 72.838,
+      "next_locator": "SIDEPIECE & Aluna - Misbehave",
+      "since_previous_seconds": 43.969,
       "locator_id": 31,
       "track_number": 32
     },
@@ -476,6 +575,9 @@
       "absolute_beats": 4136.0,
       "bar_number": 1035,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 58.182,
+      "next_locator": "Final Request - What's Up",
+      "since_previous_seconds": 72.838,
       "locator_id": 32,
       "track_number": 33
     },
@@ -490,6 +592,9 @@
       "absolute_beats": 4264.0,
       "bar_number": 1067,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 80.0,
+      "next_locator": "Block & Crown x Fiscaro x Manolo - Mami",
+      "since_previous_seconds": 58.182,
       "locator_id": 33,
       "track_number": 34
     },
@@ -504,6 +609,9 @@
       "absolute_beats": 4440.0,
       "bar_number": 1111,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 59.091,
+      "next_locator": "BYOR - Set Me Free",
+      "since_previous_seconds": 80.0,
       "locator_id": 34,
       "track_number": 35
     },
@@ -518,6 +626,9 @@
       "absolute_beats": 4570.0,
       "bar_number": 1143,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 70.861,
+      "next_locator": "GYSNOIZE - Check It Out",
+      "since_previous_seconds": 59.091,
       "locator_id": 35,
       "track_number": 36
     },
@@ -532,6 +643,9 @@
       "absolute_beats": 4726.0,
       "bar_number": 1182,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 51.429,
+      "next_locator": "GYSNOIZE - There Is No Place To Hide",
+      "since_previous_seconds": 70.861,
       "locator_id": 36,
       "track_number": 37
     },
@@ -546,6 +660,9 @@
       "absolute_beats": 4840.0,
       "bar_number": 1211,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 97.444,
+      "next_locator": "Disco Lines & Tinashe - No Broke Boys (dansyn Remix)",
+      "since_previous_seconds": 51.429,
       "locator_id": 37,
       "track_number": 38
     },
@@ -560,6 +677,9 @@
       "absolute_beats": 5056.0,
       "bar_number": 1265,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 14.436,
+      "next_locator": "Nicky Romero & Monocule - Lost In Light",
+      "since_previous_seconds": 97.444,
       "locator_id": 38,
       "track_number": 39
     },
@@ -574,6 +694,9 @@
       "absolute_beats": 5088.0,
       "bar_number": 1273,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 57.677,
+      "next_locator": "GYSNOIZE - Is It Silence (Deep House Remix)",
+      "since_previous_seconds": 14.436,
       "locator_id": 39,
       "track_number": 40
     },
@@ -588,6 +711,9 @@
       "absolute_beats": 5216.0,
       "bar_number": 1305,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 28.657,
+      "next_locator": "ZERB & Wiz Khalifa - Location",
+      "since_previous_seconds": 57.677,
       "locator_id": 40,
       "track_number": 41
     },
@@ -602,6 +728,9 @@
       "absolute_beats": 5280.0,
       "bar_number": 1321,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 27.761,
+      "next_locator": "Nathan Dawe & Abi Flynn - Hold On",
+      "since_previous_seconds": 28.657,
       "locator_id": 45,
       "track_number": 42
     },
@@ -616,6 +745,9 @@
       "absolute_beats": 5342.0,
       "bar_number": 1336,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 58.209,
+      "next_locator": "Chique - Face",
+      "since_previous_seconds": 27.761,
       "locator_id": 46,
       "track_number": 43
     },
@@ -630,6 +762,9 @@
       "absolute_beats": 5472.0,
       "bar_number": 1369,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 28.657,
+      "next_locator": "Kamino & Kyra Mastro - Vertigo",
+      "since_previous_seconds": 58.209,
       "locator_id": 41,
       "track_number": 44
     },
@@ -644,6 +779,9 @@
       "absolute_beats": 5536.0,
       "bar_number": 1385,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 42.985,
+      "next_locator": "Tujamo & Gamurel Sori - No Excuse",
+      "since_previous_seconds": 28.657,
       "locator_id": 42,
       "track_number": 45
     },
@@ -658,6 +796,9 @@
       "absolute_beats": 5632.0,
       "bar_number": 1409,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 14.328,
+      "next_locator": "Yves V & Diego Miranda - Been A Long Time",
+      "since_previous_seconds": 42.985,
       "locator_id": 44,
       "track_number": 46
     },
@@ -672,6 +813,9 @@
       "absolute_beats": 5664.0,
       "bar_number": 1417,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 27.761,
+      "next_locator": "April Girl - I Drive",
+      "since_previous_seconds": 14.328,
       "locator_id": 47,
       "track_number": 47
     },
@@ -686,6 +830,9 @@
       "absolute_beats": 5726.0,
       "bar_number": 1432,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 65.373,
+      "next_locator": "Voost - Memories",
+      "since_previous_seconds": 27.761,
       "locator_id": 48,
       "track_number": 48
     },
@@ -700,6 +847,9 @@
       "absolute_beats": 5872.0,
       "bar_number": 1469,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 21.386,
+      "next_locator": "Lyle M - Paralyzed",
+      "since_previous_seconds": 65.373,
       "locator_id": 49,
       "track_number": 49
     },
@@ -714,6 +864,9 @@
       "absolute_beats": 5920.0,
       "bar_number": 1481,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 56.889,
+      "next_locator": "Freemasons - True Love Survivor (2015 Future Classic Club Mix)",
+      "since_previous_seconds": 21.386,
       "locator_id": 51,
       "track_number": 50
     },
@@ -728,6 +881,9 @@
       "absolute_beats": 6048.0,
       "bar_number": 1513,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 42.667,
+      "next_locator": "GYSNOIZE - Electric Heart",
+      "since_previous_seconds": 56.889,
       "locator_id": 54,
       "track_number": 51
     },
@@ -742,6 +898,9 @@
       "absolute_beats": 6144.0,
       "bar_number": 1537,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 42.667,
+      "next_locator": "Dansyn & NO STATIC - Pressure",
+      "since_previous_seconds": 42.667,
       "locator_id": 53,
       "track_number": 52
     },
@@ -756,6 +915,9 @@
       "absolute_beats": 6240.0,
       "bar_number": 1561,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 42.614,
+      "next_locator": "Alkemy & Luis Torres & Mike Rezna - Jumpin",
+      "since_previous_seconds": 42.667,
       "locator_id": 52,
       "track_number": 53
     },
@@ -770,6 +932,9 @@
       "absolute_beats": 6336.0,
       "bar_number": 1585,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 42.353,
+      "next_locator": "Kaskade & CID & Anabel Englund - Vision Blurred",
+      "since_previous_seconds": 42.614,
       "locator_id": 55,
       "track_number": 54
     },
@@ -784,6 +949,9 @@
       "absolute_beats": 6432.0,
       "bar_number": 1609,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 42.353,
+      "next_locator": "AVALAN ROKSTON - Wide Awake",
+      "since_previous_seconds": 42.353,
       "locator_id": 56,
       "track_number": 55
     },
@@ -798,6 +966,9 @@
       "absolute_beats": 6528.0,
       "bar_number": 1633,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 55.588,
+      "next_locator": "Thomas Gold & Barmuda - Gimme Your Love",
+      "since_previous_seconds": 42.353,
       "locator_id": 57,
       "track_number": 56
     },
@@ -812,6 +983,9 @@
       "absolute_beats": 6654.0,
       "bar_number": 1664,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 29.014,
+      "next_locator": "SIDEPIECE & Alok & Victor Ruiz - Mind Illuminate",
+      "since_previous_seconds": 55.588,
       "locator_id": 58,
       "track_number": 57
     },
@@ -826,6 +1000,9 @@
       "absolute_beats": 6720.0,
       "bar_number": 1681,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 42.044,
+      "next_locator": "BLOND:ISH & Zeeba - Different Way (ARTBAT Remix)",
+      "since_previous_seconds": 29.014,
       "locator_id": 59,
       "track_number": 58
     },
@@ -840,6 +1017,9 @@
       "absolute_beats": 6816.0,
       "bar_number": 1705,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 28.029,
+      "next_locator": "Kelland - HURTS",
+      "since_previous_seconds": 42.044,
       "locator_id": 60,
       "track_number": 59
     },
@@ -854,6 +1034,9 @@
       "absolute_beats": 6880.0,
       "bar_number": 1721,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 42.044,
+      "next_locator": "Local Singles - Catch & Kiss",
+      "since_previous_seconds": 28.029,
       "locator_id": 61,
       "track_number": 60
     },
@@ -868,6 +1051,9 @@
       "absolute_beats": 6976.0,
       "bar_number": 1745,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 28.029,
+      "next_locator": "220 KID - Now The Love Is Gone",
+      "since_previous_seconds": 42.044,
       "locator_id": 62,
       "track_number": 61
     },
@@ -882,6 +1068,9 @@
       "absolute_beats": 7040.0,
       "bar_number": 1761,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 84.088,
+      "next_locator": "Deophonik - The Answer (Branco Simonetti Remix)",
+      "since_previous_seconds": 28.029,
       "locator_id": 68,
       "track_number": 62
     },
@@ -896,6 +1085,9 @@
       "absolute_beats": 7232.0,
       "bar_number": 1809,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 28.029,
+      "next_locator": "Declain & Elle Vee - Favorite Person",
+      "since_previous_seconds": 84.088,
       "locator_id": 67,
       "track_number": 63
     },
@@ -910,6 +1102,9 @@
       "absolute_beats": 7296.0,
       "bar_number": 1825,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 56.058,
+      "next_locator": "GYSNOIZE - Control",
+      "since_previous_seconds": 28.029,
       "locator_id": 66,
       "track_number": 64
     },
@@ -924,6 +1119,9 @@
       "absolute_beats": 7424.0,
       "bar_number": 1857,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": 83.986,
+      "next_locator": "John Summit & The Chainsmokers & Ilsey - ALL THE TIME",
+      "since_previous_seconds": 56.058,
       "locator_id": 65,
       "track_number": 65
     },
@@ -938,6 +1136,9 @@
       "absolute_beats": 7616.0,
       "bar_number": 1905,
       "time_signature_section_start": "1.1.1",
+      "duration_seconds": null,
+      "next_locator": null,
+      "since_previous_seconds": 83.986,
       "locator_id": 64,
       "track_number": 66
     }

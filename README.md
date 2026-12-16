@@ -16,9 +16,15 @@ large Ableton Live sets.
 
 ## Current Release
 
-Version `2026.10.30` is tested and validated for Ableton Live 12.4.7. The
-compatibility suite exercises all six CLIs against the canonical project fixture
-with Live 12.4.7 creator metadata.
+Version `2026.12.16` adds tempo-aware locator intervals, plug-in inventory
+filters and summaries, faster single-pass manifest parsing, and comprehensive
+Python maintainer documentation. Seven-run canonical benchmarks measured
+33.4% faster manifests and 32.4% faster audit bundles.
+
+The compatibility suite exercises all six session-file CLIs against the
+canonical project fixture with creator metadata through Live 12.4.17. These are
+metadata smoke checks; installed plug-in database qualification is documented
+separately in the Plug-in Inventory guide.
 
 ## Points Of Interest
 
@@ -47,13 +53,13 @@ with Live 12.4.7 creator metadata.
   changes to locators, timing maps, tracks, clips, samples, and devices/plugins.
 - Include metadata such as BPM, bar/beat position, time signature, absolute
   seconds, normalized seconds, Ableton locator IDs, and sequential track
-  numbers.
+  numbers, plus tempo-aware section durations and adjacent locator labels.
 - Validate changes against canonical Ableton Live fixture files and benchmark
   performance against another git ref.
 
 ## Tools Collection
 
-- [Plug-in Inventory](<docs/Plugin Inventory.md>): `src/extract_plugin_inventory.py` reads Live's local scan cache and browser index to export external plug-ins as formatted text, JSON, CSV, or TSV. It preserves Live's tag hierarchy and raw scanner subcategories, resolves AU component paths where possible, and reports unknown versions/paths explicitly. See its database compatibility limits separately from the released session-file tools.
+- [Plug-in Inventory](<docs/Plugin Inventory.md>): `src/extract_plugin_inventory.py` reads Live's local scan cache and browser index to export external plug-ins as formatted text, JSON, CSV, or TSV. It preserves Live's tag hierarchy and raw scanner subcategories, resolves AU component paths where possible, and reports unknown versions/paths explicitly. Filter by plug-in format, manufacturer, or path status, or request a compact JSON/text summary. See its database compatibility limits separately from the released session-file tools.
 
 - [Extract Locators](<docs/Extract Locators.md>): `src/extract_locators.py` extracts Ableton Live arrangement locators from `.als` session files and writes timestamped tracklists. It supports tempo changes, linear tempo ramps, offsets, TSV exports, CSV exports, Mixcloud exports, Adobe Audition marker exports, REAPER marker CSV exports, Logic Pro/Pro Tools/Cubase/Nuendo MIDI marker-map presets, WebVTT chapter exports, CUE sheet exports, Markdown reports, Standard MIDI marker exports with optional tempo/time-signature timing maps, JSON exports, optional key stripping, configurable TSV/CSV heading rows, and optional locator metadata columns.
 
@@ -75,7 +81,7 @@ with Live 12.4.7 creator metadata.
 
 ## Testing
 
-- [Tests](tests/README.md): Run `python3 -m unittest discover -s tests` from the repository root to validate the session-file CLI tools against the canonical Ableton Live fixture set, including the Ableton Live 12.4.7 compatibility pass, and the plug-in inventory against synthetic database fixtures. Coverage checks are a separate workflow described in the test documentation.
+- [Tests](tests/README.md): Run `python3 -m unittest discover -s tests` from the repository root to validate the session-file CLI tools against the canonical Ableton Live fixture set, including creator-metadata smoke coverage through Ableton Live 12.4.17, and the plug-in inventory against synthetic database fixtures. Coverage checks are a separate workflow described in the test documentation.
 - [Validation Benchmark](scripts/benchmark_validation.py): Run `python3 scripts/benchmark_validation.py --compare-ref=main` to measure current CLI performance against another git ref.
 
 ## License
