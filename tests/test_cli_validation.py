@@ -1,4 +1,20 @@
-"""End-to-end regression tests for the public Ableton Live Tools CLIs."""
+"""End-to-end regression tests for the public Ableton Live Tools CLIs.
+
+This suite runs the six ALS-reading command-line tools in subprocesses against
+examples/validation/RYM_2026-03.als. It covers the whole user path: arguments,
+compressed XML parsing, report files, serialized values, diagnostics, and exit
+status. Plug-in database extraction has its own synthetic catalog suite in
+test_plugin_inventory.py; small timing/defensive helpers are covered separately.
+
+The canonical set includes many tracks, clips, devices, locators, and referenced
+assets, but the referenced audio/preset files are not bundled here. Missing
+media is therefore expected evidence for health tests, not test corruption.
+Fixtures and expected counts are described in examples/validation/README.md.
+
+Temporary output directories prevent generated reports from replacing checked-in
+examples. Creator-string compatibility cases modify one older fixture's metadata;
+they are smoke tests, not independent sets saved by every named Live release.
+"""
 
 import csv
 import gzip
@@ -10,6 +26,9 @@ import tempfile
 import unittest
 
 
+# Resolve fixtures relative to this file, independent of the shell's directory.
+# The canonical session and golden reports are maintained data, not files this
+# suite may regenerate in place.
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES_DIR = REPO_ROOT / "examples" / "validation"
 ALS_PATH = EXAMPLES_DIR / "RYM_2026-03.als"
@@ -22,17 +41,30 @@ AUDIT_SCRIPT = REPO_ROOT / "src" / "audit_project.py"
 
 
 class CliValidationTests(unittest.TestCase):
-    """
-    End-to-end CLI checks against the canonical validation ALS file.
+    """Protect complete public workflows against known serialized examples.
 
-    These tests intentionally use the command-line scripts instead of importing
-    private functions. That makes them slower than unit tests, but it verifies
-    the exact workflow users run: argument parsing, file writing, exit codes,
-    and fixture-compatible output.
+    Most cases ask run_cli to require success immediately. Tests expecting a health
+    threshold, semantic difference, missing input, or usage error set check=False
+    and assert the intended status themselves. Subprocess capture also exercises
+    the non-interactive, uncolored diagnostic paths used by automation.
+
+    Golden text/binary comparisons are intentionally strict. Structured comparisons
+    normalize only explicitly variable fields, preserving the musical/project data
+    that should remain stable across checkouts and script releases.
     """
 
     def run_cli(self, *args, check=True):
-        """Run a CLI without bytecode side effects and optionally require success."""
+        """Launch the requested script using python3 from PATH and capture both streams.
+
+        args contains the script path followed by its public arguments. The repository
+        root is the working directory, making relative fixture references predictable.
+        The existing environment is retained, including any opt-in coverage startup
+        hook; PYTHONDONTWRITEBYTECODE prevents bytecode artifacts during the run.
+
+        check=True turns a nonzero status into a test failure with full diagnostics.
+        With check=False, the caller must assert the expected status and any error/report
+        contract. This helper does not treat a deliberate health/diff failure as success.
+        """
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
 
@@ -54,21 +86,38 @@ class CliValidationTests(unittest.TestCase):
         return result
 
     def assert_files_match(self, expected_path, actual_path):
-        """Assert that two UTF-8 text fixtures match exactly."""
+        """Compare complete UTF-8 contents rather than selected output fragments.
+
+        This guards headings, quoting, field order, formatting, and locator labels as
+        well as values. Paths must name existing test/golden files; read errors should
+        fail the test rather than be converted into an empty comparison.
+        """
         expected = Path(expected_path).read_text(encoding="utf-8")
         actual = Path(actual_path).read_text(encoding="utf-8")
         self.assertEqual(actual, expected)
 
     def assert_binary_files_match(self, expected_path, actual_path):
-        """Assert that two binary output fixtures match exactly."""
+        """Compare every byte of a generated binary export with its golden fixture.
+
+        MIDI timing and marker files are not normalized. Exact comparison catches
+        changes in chunk lengths, event ordering, delta encodings, and text payloads
+        that presence checks alone would miss.
+        """
         expected = Path(expected_path).read_bytes()
         actual = Path(actual_path).read_bytes()
         self.assertEqual(actual, expected)
 
     def write_modified_fixture(self, output_path, replacements):
-        """Write a temporary ALS fixture with exact compressed XML replacements."""
+        """Write a gzip-compressed copy with exact, one-occurrence XML replacements.
+
+        Each requested old byte sequence must exist before replacement. This ensures
+        a changed fixture layout cannot silently turn a mutation test into the unchanged
+        baseline case. The checked-in ALS is never rewritten; only output_path changes.
+        """
         xml_payload = gzip.decompress(ALS_PATH.read_bytes())
 
+        # Assert the mutation's precondition before changing the copy. Otherwise an
+        # updated XML fixture could make the intended regression scenario disappear.
         for old_payload, new_payload in replacements:
             self.assertIn(old_payload, xml_payload)
             xml_payload = xml_payload.replace(old_payload, new_payload, 1)
@@ -76,7 +125,12 @@ class CliValidationTests(unittest.TestCase):
         Path(output_path).write_bytes(gzip.compress(xml_payload))
 
     def write_creator_fixture(self, output_path, creator):
-        """Write a temporary ALS fixture with a synthetic Ableton creator string."""
+        """Change only the canonical set's Creator attribute in a temporary copy.
+
+        The original musical/project structure remains from the Live 12.3.6 fixture.
+        Callers can exercise metadata tolerance and propagation for a newer label, but
+        this helper cannot establish that release's complete serialization compatibility.
+        """
         self.write_modified_fixture(
             output_path,
             [
@@ -88,6 +142,12 @@ class CliValidationTests(unittest.TestCase):
         )
 
     def test_extract_locators_highres_fixtures_match(self):
+        """Preserve precise locator timestamps, headings, labels, and offset behavior.
+
+        The three-decimal export and 27-second offset are shared by the high-resolution
+        TSV and Mixcloud examples. Comparing both full files catches disagreement
+        between serializers that consume the same computed locator rows.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             actual_tsv = temp_path / "RYM_2026-03_locators_highres.tsv"
@@ -116,6 +176,13 @@ class CliValidationTests(unittest.TestCase):
             )
 
     def test_extract_locators_metadata_fixtures_match(self):
+        """Preserve all selected locator metadata in TSV and structured JSON.
+
+        The all-column fixture includes tempo, musical position, raw/normalized time,
+        identifiers, numbering, and neighboring-locator intervals. Only script version
+        and absolute source path are normalized in JSON; all exported values and column
+        ordering must otherwise match the canonical example exactly.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             actual_tsv = temp_path / "RYM_2026-03_locators_metadata.tsv"
@@ -156,6 +223,12 @@ class CliValidationTests(unittest.TestCase):
             self.assertEqual(actual, expected)
 
     def test_extract_locators_audition_marker_fixture_matches(self):
+        """Keep Audition's tab-separated marker import format despite its .csv suffix.
+
+        The 27-second offset is applied before marker formatting. Comparing the complete
+        fixture protects fixed marker fields and millisecond timestamps, including the
+        intentional extension/content mismatch required by this export workflow.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             actual_tsv = temp_path / "RYM_2026-03_locators.tsv"
@@ -177,6 +250,13 @@ class CliValidationTests(unittest.TestCase):
             )
 
     def test_extract_locators_interchange_format_fixtures_match(self):
+        """Preserve distinct CSV, chapter, cue-sheet, and REAPER export contracts.
+
+        One extraction feeds several writers with the same locator rows and offset.
+        The explicit rendered-audio filename affects the CUE sheet. Complete fixture
+        comparisons catch each format's quoting, timing, headings, and fixed fields
+        without assuming that all .csv outputs share the same layout.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             actual_tsv = temp_path / "RYM_2026-03_locators.tsv"
@@ -221,6 +301,12 @@ class CliValidationTests(unittest.TestCase):
             )
 
     def test_extract_locators_markdown_and_midi_fixtures_match(self):
+        """Keep the human metadata table and beat-position MIDI marker stream stable.
+
+        Markdown contains all selected wall-clock/musical fields. MIDI uses absolute
+        Ableton beats rather than the text export's normalized/offset timestamps.
+        Exact text and binary comparisons protect both coordinate-system contracts.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             actual_tsv = temp_path / "RYM_2026-03_locators.tsv"
@@ -250,6 +336,12 @@ class CliValidationTests(unittest.TestCase):
             )
 
     def test_extract_locators_midi_timing_map_fixture_matches(self):
+        """Preserve marker, tempo, and time-signature MIDI event serialization.
+
+        The timing-map flag adds timing meta events to the same marker writer. A full
+        binary fixture comparison checks the resulting event order and encodings;
+        it does not exercise import/playback in a receiving DAW.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             actual_tsv = temp_path / "RYM_2026-03_locators.tsv"
@@ -273,6 +365,12 @@ class CliValidationTests(unittest.TestCase):
             )
 
     def test_extract_locators_daw_midi_presets_write_marker_maps(self):
+        """Produce named Standard MIDI marker maps for each DAW convenience option.
+
+        All four options share one writer but select distinct track-name payloads.
+        Header/track-chunk and known-marker checks verify the exported container and
+        preset naming without claiming a native Logic/Pro Tools/Cubase/Nuendo import test.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             actual_tsv = temp_path / "RYM_2026-03_locators.tsv"
@@ -313,6 +411,12 @@ class CliValidationTests(unittest.TestCase):
                 self.assertIn(b"HAYLA - Fall Again", payload, key)
 
     def test_timeline_locator_rows_match_locator_metadata(self):
+        """Keep the independent timeline and locator timing implementations aligned.
+
+        Select absolute seconds, name, locator ID, and raw beats at matching precision.
+        Fixture fields are addressed by heading so added metadata columns cannot shift
+        the expected identity/time values. Exact row equality protects order and values.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             actual_tsv = Path(temp_dir) / "RYM_2026-03.timeline-locators.tsv"
 
@@ -341,6 +445,13 @@ class CliValidationTests(unittest.TestCase):
             self.assertEqual(timeline_rows, expected_rows)
 
     def test_project_manifest_outputs_inventory_tables(self):
+        """Retain the canonical project's complete inventory categories and counts.
+
+        The expected file set checks the bundle interface. Counts distinguish repeated
+        references from unique samples/assets, while known native/third-party devices
+        and preset suffixes ensure category extraction is not merely returning totals.
+        Zero existing samples is expected because fixture media are not distributed.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir) / "project_manifest"
 
@@ -351,6 +462,8 @@ class CliValidationTests(unittest.TestCase):
                 output_dir,
             )
 
+            # File presence protects the bundle shape; the semantic assertions below
+            # protect whether those files contain the expected parsed project, not empty data.
             expected_files = (
                 "project_inventory.md",
                 "project_manifest.json",
@@ -369,6 +482,8 @@ class CliValidationTests(unittest.TestCase):
             manifest = json.loads(
                 (output_dir / "project_manifest.json").read_text(encoding="utf-8")
             )
+            # Counts have different aggregation levels: clips are occurrences, samples and
+            # assets are deduplicated references, and device rows describe track-local usage.
             summary = manifest["summary"]
 
             self.assertEqual(summary["track_count"], 160)
@@ -415,6 +530,13 @@ class CliValidationTests(unittest.TestCase):
             self.assertIn("| Existing Sample Count | 0 |", markdown)
 
     def test_project_health_reports_missing_samples(self):
+        """Report expected missing media while allowing a non-failing diagnostic run.
+
+        --fail-on=none changes the process outcome, not the critical health status.
+        The fixture's absent audio and preset references, source Creator metadata,
+        structured categories, and Markdown report must remain visible in a successful
+        export used for inspection or automation.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             markdown_path = temp_path / "health.md"
@@ -452,6 +574,12 @@ class CliValidationTests(unittest.TestCase):
             self.assertIn("missing_samples", markdown)
 
     def test_semantic_diff_same_file_has_no_changes(self):
+        """Make two parses of the same set produce an empty semantic delta.
+
+        Every section must have zero additions/removals, not merely a same status.
+        This catches nondeterministic signature content or host-derived
+        fields accidentally becoming changes during an otherwise identical comparison.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             markdown_path = temp_path / "semantic_diff.md"
@@ -481,6 +609,12 @@ class CliValidationTests(unittest.TestCase):
                 self.assertEqual(section["removed_count"], 0, section["name"])
 
     def test_semantic_diff_detects_locator_name_change(self):
+        """Represent a one-locator rename as one removal and one addition.
+
+        Only a known XML-escaped locator name is mutated, preserving counts and timing.
+        The two-item semantic delta and unchanged summary demonstrate inventory-signature
+        comparison rather than raw XML diffing or an unsupported rename classifier.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             changed_path = temp_path / "RYM_2026-03_changed_locator.als"
@@ -513,6 +647,8 @@ class CliValidationTests(unittest.TestCase):
             locator_section = sections["locators"]
 
             self.assertEqual(diff["status"], "different")
+            # A signature-based diff has no special rename operation. One old locator
+            # signature disappears and one new signature appears, hence two changed items.
             self.assertEqual(diff["change_count"], 2)
             self.assertEqual(diff["summary_changes"], [])
             self.assertEqual(locator_section["added_count"], 1)
@@ -527,6 +663,13 @@ class CliValidationTests(unittest.TestCase):
             )
 
     def test_project_audit_bundle_writes_reused_reports(self):
+        """Keep the default audit bundle and its manifest/health handoff contract.
+
+        The fixture is still critical because media are missing, but --fail-on=none
+        permits export with status 0. Expected files, counts, embedded health status,
+        and reuse metadata protect the bundled interface. No baseline means no semantic
+        diff, and full locator/timeline row exports are intentionally absent.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir) / "project_audit"
 
@@ -584,6 +727,12 @@ class CliValidationTests(unittest.TestCase):
             )
 
     def test_project_audit_same_file_diff_has_no_changes(self):
+        """Include optional semantic reports and mirror their unchanged status in audit.
+
+        Providing the same file as --before activates the comparison path. Both diff
+        files must exist, and the top-level audit summary must agree with their zero
+        change count, catching divergence between bundle and standalone diff payloads.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir) / "project_audit"
 
@@ -613,9 +762,18 @@ class CliValidationTests(unittest.TestCase):
             self.assertEqual(audit["semantic_diff"]["change_count"], 0)
 
     def test_ableton_live_12_4_x_compatibility_across_all_clis(self):
+        """Exercise creator-label smoke compatibility through all six ALS CLI flows.
+
+        Each case rewrites only Creator on the older canonical set and runs locators,
+        timeline, manifest, health, same-file diff, and audit. Metadata must propagate
+        through the reports, and the identical diff must remain same. These cases do
+        not substitute for representative sets actually saved by the named versions.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
 
+            # These are metadata substitutions on one canonical serialization. Adding a
+            # version string here expands smoke coverage, not native saved-set qualification.
             for creator_version in (
                 "Ableton Live 12.4.3",
                 "Ableton Live 12.4.5",
@@ -689,6 +847,12 @@ class CliValidationTests(unittest.TestCase):
                     )
 
     def test_project_health_and_audit_failure_thresholds(self):
+        """Separate factual critical status from configurable process failure policy.
+
+        The same missing-media set is run with default thresholds and --fail-on=none.
+        JSON status remains critical in every case, while exit_code and subprocess
+        status change together. This protects automation without concealing findings.
+        """
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             health_json = temp_path / "health.json"
@@ -741,6 +905,8 @@ class CliValidationTests(unittest.TestCase):
                 (audit_pass_dir / "project_audit.json").read_text(encoding="utf-8")
             )
 
+            # Policy can suppress process failure without changing factual findings.
+            # Assert both fields so a future implementation cannot equate status 0 with healthy.
             self.assertEqual(health["status"], "critical")
             self.assertEqual(health["exit_code"], 1)
             self.assertEqual(health_pass["status"], "critical")
@@ -751,6 +917,12 @@ class CliValidationTests(unittest.TestCase):
             self.assertEqual(audit_pass["exit_code"], 0)
 
     def test_missing_input_returns_error_exit_code(self):
+        """Give every ALS tool a missing input and require a consistent runtime error.
+
+        The nonexistent path is shared across tools, while generated output locations
+        stay under the system temporary directory. Status 1 and the standard error
+        summary distinguish an input failure from argparse usage errors or tracebacks.
+        """
         missing_file = REPO_ROOT / "examples" / "validation" / "missing.als"
 
         locator_result = self.run_cli(
@@ -807,6 +979,12 @@ class CliValidationTests(unittest.TestCase):
         self.assertIn("status     error", audit_result.stderr)
 
     def test_cue_audio_without_cue_returns_argument_error(self):
+        """Reject a rendered-audio filename when no CUE output has been requested.
+
+        This is an option dependency checked before extraction. Status 2 and the named
+        requirement message protect a clear usage error instead of silently ignoring
+        the filename or attempting to read the set.
+        """
         result = self.run_cli(
             LOCATORS_SCRIPT,
             ALS_PATH,
@@ -818,6 +996,12 @@ class CliValidationTests(unittest.TestCase):
         self.assertIn("--cue-audio requires --cue", result.stderr)
 
     def test_midi_timing_map_without_midi_returns_argument_error(self):
+        """Reject MIDI timing metadata when no MIDI destination is selected.
+
+        The CLI must report the dependent --midi requirement with status 2. This avoids
+        accepting a flag that cannot produce any output and keeps usage failures
+        separate from input-file errors.
+        """
         result = self.run_cli(
             LOCATORS_SCRIPT,
             ALS_PATH,

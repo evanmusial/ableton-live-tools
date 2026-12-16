@@ -8,6 +8,34 @@ linear tempo ramps, time signatures, pre-roll positions, and user offsets. The
 same normalized locator records feed text, table, chapter, cue, and MIDI outputs
 so timing behavior remains consistent across formats.
 
+A locator is a named point on Live's arrangement timeline. Ableton stores its
+position in quarter-note beats; exporters need either elapsed seconds or MIDI
+ticks, so understanding the timing conversion is the central maintenance task.
+Input comes from saved files rather than a running copy of Live. Parsing reads
+the source XML; writers export to the caller's chosen destinations.
+
+Read the execution flow in this order:
+
+1. ``main`` handles CLI errors, while ``parse_args`` and ``run`` choose paths,
+   options, and output files.
+2. ``parse_als_locator_data`` decompresses when necessary and feeds
+   ``LocatorXMLCollector`` with XML start/end events.
+3. ``extract_locator_data`` normalizes timing maps, computes immutable rows,
+   sorts them, and derives intervals between neighboring locators.
+4. The ``write_*`` functions reuse those rows for each requested format.
+   Text exports use normalized/offset seconds; MIDI uses absolute beat positions.
+
+The collector is also used by ``extract_project_manifest.py`` during its own
+XML traversal. ``diff_als_semantic.py`` and ``audit_project.py`` use the richer
+extraction result when they need locator/timing signatures. Keep raw collection
+separate from export normalization: manifest counts deliberately include raw
+pre-zero and duplicate events that export timing maps collapse.
+
+All work is synchronous. Parser callbacks borrow their caller's path list;
+writers own their file handles through context managers. Multiple outputs are
+written in sequence rather than as one transaction, so an error in a later
+writer can leave earlier outputs on disk.
+
 See ``docs/Extract Locators.md`` for CLI and format documentation.
 
 Author: Evan Musial <evan@evan.engineer>
@@ -31,10 +59,18 @@ import xml.parsers.expat as expat
 import zlib
 
 
+# File/report identities are emitted into exports. They are not inferred from
+# argv[0], so temporary benchmark copies still identify the original tool.
 SCRIPT_NAME = "extract_locators.py"
 SCRIPT_VERSION = "2026.06.15"
 REPORT_TITLE = "Locator Extraction Results"
+# Live coordinates are quarter-note beats, and BPM is quarter notes per minute.
+# Missing timing automation uses 120 BPM and the packed 4/4 enum 201. Pointee IDs
+# below identify the observed global tempo/meter envelope targets, not XML node
+# IDs in general; unrelated envelopes use the same event tag names.
 DEFAULT_BPM = 120.0
+# Four-MiB byte reads amortize Expat input overhead without retaining a document
+# tree. This is a batch size; the parser still accepts arbitrarily many chunks.
 LOCATOR_XML_READ_CHUNK_SIZE = 4 * 1024 * 1024
 TEMPO_AUTOMATION_POINTEE_ID = "8"
 TIME_SIGNATURE_AUTOMATION_POINTEE_ID = "10"
@@ -59,6 +95,9 @@ LOCATOR_XML_INTERESTING_TAGS = frozenset(
 )
 LOCATOR_XML_INTERESTING_END_TAGS = frozenset(("AutomationEnvelope", "Locator"))
 
+# Canonical column names are the API shared by argument parsing, text writers,
+# and JSON serialization. Their sequence controls --all-columns output order;
+# headers are display labels and aliases only affect user input spellings.
 DEFAULT_TIME_HEADER = "Time"
 DEFAULT_LABEL_HEADER = "Locator Name"
 DEFAULT_TSV_COLUMNS = ("time", "label")
@@ -79,6 +118,9 @@ OPTIONAL_TSV_COLUMNS = (
 )
 ALL_TSV_COLUMNS = (*DEFAULT_TSV_COLUMNS, *OPTIONAL_TSV_COLUMNS)
 DEFAULT_METADATA_DECIMAL_PLACES = 3
+# External import formats use fixed schemas independent of selected metadata
+# columns. A locator is a point marker in Audition and REAPER even when its row
+# also has an interval to the next locator.
 AUDITION_MARKER_HEADERS = (
     "Name",
     "Start",
@@ -91,16 +133,24 @@ AUDITION_ZERO_DURATION = "0:00.000"
 AUDITION_TIME_FORMAT = "decimal"
 AUDITION_MARKER_TYPE = "Cue"
 REAPER_MARKER_HEADERS = ("#", "Name", "Start", "End", "Length")
+# Each option names the same SMF writer with a DAW-specific track label. These
+# are interchange presets, not native proprietary project-file generators.
 DAW_MIDI_PRESETS = (
     ("logic_midi", "Logic Pro Marker Map"),
     ("pro_tools_midi", "Pro Tools Marker Map"),
     ("cubase_midi", "Cubase Marker Map"),
     ("nuendo_midi", "Nuendo Marker Map"),
 )
+# WebVTT requires an end even when the rendered media end is unknown. CUE uses
+# 75 CD frames per second; MIDI uses 480 ticks per quarter note. These are three
+# independent representations and must not share rounding/offset assumptions.
 WEBVTT_FINAL_CUE_SECONDS = 1.0
 CUE_FRAMES_PER_SECOND = 75
 CUE_DEFAULT_AUDIO_SUFFIX = ".wav"
 MIDI_TICKS_PER_QUARTER_NOTE = 480
+# The writer emits a format-0 Standard MIDI file: one track, big-endian chunk
+# headers, and MIDI meta-event type bytes. The metronome constants are payload
+# defaults rather than a playback clock read from the ALS file.
 MIDI_FORMAT_SINGLE_TRACK = 0
 MIDI_TRACK_COUNT = 1
 MIDI_MARKER_META_TYPE = 0x06
@@ -129,6 +179,8 @@ COLUMN_HEADERS = {
     "since_previous_seconds": "Since Previous (Seconds)",
 }
 
+# Aliases normalize CLI vocabulary only. Stored JSON keys always use the
+# canonical names so downstream consumers do not need to handle every spelling.
 COLUMN_ALIASES = {
     "name": "label",
     "locator_name": "label",
@@ -198,10 +250,21 @@ FG_VALUE = "\033[38;5;231m"
 
 
 class LocatorToolError(Exception):
-    """A user-facing problem that should be reported without a traceback."""
+    """Carry an expected extraction or output failure to the CLI boundary.
+
+    ``problem`` is a short display-ready explanation; ``details`` is an ordered
+    list of label/value pairs. Helpers raise this instead of printing, allowing
+    ``main`` to choose stderr, color, and exit code consistently. Unexpected Python
+    exceptions are not converted here and can still propagate to library callers.
+    """
 
     def __init__(self, problem, details=None):
-        """Store the summary and structured detail rows for CLI reporting."""
+        """Store the human-readable problem and optional ordered detail rows.
+
+        An omitted or empty details collection becomes a new empty list. The supplied
+        nonempty collection is retained rather than copied, so callers should finish
+        constructing it before exposing the exception to another layer.
+        """
         super().__init__(problem)
         self.problem = problem
         self.details = details or []
@@ -217,7 +280,12 @@ class LocatorArgumentParser(argparse.ArgumentParser):
     """
 
     def error(self, message):
-        """Report a usage error in the standard CLI format and exit with 2."""
+        """Print usage and the structured error report, then raise SystemExit(2).
+
+        This handles malformed CLI input before any extraction starts. Runtime file,
+        XML, and output failures instead travel through ``LocatorToolError`` and become
+        exit code 1 in ``main``.
+        """
         self.print_usage(sys.stderr)
         print_report(
             "error",
@@ -230,7 +298,13 @@ class LocatorArgumentParser(argparse.ArgumentParser):
 
 @dataclass(frozen=True)
 class LocatorSource:
-    """Raw locator data as it appears in the Ableton session file."""
+    """Hold one raw locator before any time conversion or label cleanup.
+
+    ``locator_id`` is Live's XML identity string and may be empty. ``beat`` uses
+    Ableton quarter-note units, including negative pre-roll positions. ``name`` is
+    the collected label, with parser defaults already applied. Frozen records make
+    it safe to reuse the source while constructing several export representations.
+    """
 
     locator_id: str
     beat: float
@@ -239,7 +313,13 @@ class LocatorSource:
 
 @dataclass(frozen=True)
 class TimeSignatureEvent:
-    """A time signature that becomes active at a specific Ableton beat."""
+    """Describe the meter active from an absolute Ableton beat onward.
+
+    ``beat`` is a quarter-note coordinate, not a displayed beat number. For example,
+    one displayed beat in 6/8 occupies half a quarter note. ``numerator`` counts
+    displayed beats per bar; ``denominator`` chooses their note value. Raw events
+    may precede zero or share a beat until normalization resolves them.
+    """
 
     beat: float
     numerator: int
@@ -247,7 +327,13 @@ class TimeSignatureEvent:
 
 
 class TimeSignatureContext(NamedTuple):
-    """Computed musical-position values for one Ableton beat."""
+    """Group the musical-position values calculated for a single beat.
+
+    ``event`` is the active meter. Bar, displayed beat, and sixteenth positions are
+    one-based, matching Live's ``bar.beat.sixteenth`` display. The section-start
+    string identifies where this meter section begins, not where the queried
+    locator lies. The compact immutable tuple is reused while preparing a row.
+    """
 
     event: TimeSignatureEvent
     bar_number: int
@@ -260,7 +346,24 @@ class TimeSignatureContext(NamedTuple):
 
 @dataclass(frozen=True)
 class LocatorExportRow:
-    """All computed values that can be written for a single exported locator."""
+    """Hold the computed values shared by the locator exporters.
+
+    There are three distinct second-based coordinates: ``absolute_seconds`` is
+    relative to arrangement beat zero; ``normalized_seconds`` subtracts the earliest
+    locator; ``output_seconds`` then adds the user's offset. Keep these separate:
+    semantic comparisons and neighbor durations must not inherit display offsets.
+
+    ``absolute_beats`` retains the source quarter-note coordinate. Musical-position
+    fields describe that source coordinate; ``track_number`` is only a sorted
+    export index and is unrelated to Live audio/MIDI track IDs. The parser's locator
+    identity is retained separately in ``locator_id``.
+
+    Neighbor fields use full-precision absolute-second differences. An unavailable
+    neighbor gives ``None``: the first row has no previous interval, while the last
+    has neither a duration nor a next label. Exporters choose blank text or JSON
+    null at serialization time. Frozen rows are replaced, not edited, when numbering
+    and neighbor information become available after sorting.
+    """
 
     output_seconds: float
     name: str
@@ -281,7 +384,14 @@ class LocatorExportRow:
 
 @dataclass(frozen=True)
 class LocatorExtractionResult:
-    """Locator rows plus the timing map needed by richer export formats."""
+    """Return export rows together with their normalized timing maps.
+
+    ``rows`` is a mutable list of immutable ``LocatorExportRow`` objects in time
+    order. Timing-event tuples are snapshots that writers can reuse without parsing
+    the ALS again. These maps start at beat zero, unlike the raw collector output.
+    The frozen wrapper prevents attribute reassignment but does not freeze the list;
+    callers should avoid mutating rows while another exporter is using the result.
+    """
 
     rows: list[LocatorExportRow]
     tempo_events: tuple[tuple[float, float], ...]
@@ -289,7 +399,12 @@ class LocatorExtractionResult:
 
 
 def stream_supports_color(stream):
-    """Return True when ANSI/xterm-256 color should be emitted to this stream."""
+    """Return whether this output stream permits ANSI terminal styling.
+
+    Color requires a stream with a true ``isatty()`` result, no ``NO_COLOR`` variable,
+    and a terminal other than ``dumb``. This check is per stream, so piping stdout
+    does not incorrectly dictate how a stderr error report is styled.
+    """
     return (
         hasattr(stream, "isatty")
         and stream.isatty()
@@ -299,7 +414,12 @@ def stream_supports_color(stream):
 
 
 def colorize(text, color, *, stream=sys.stdout, bold=False):
-    """Wrap text in ANSI styling when the target stream supports it."""
+    """Wrap display text in ANSI styling only when the selected stream allows it.
+
+    The returned text includes a reset code so styling cannot bleed into later
+    terminal output. Plain redirected output is returned unchanged; callers still
+    own the eventual print/write operation.
+    """
     if not stream_supports_color(stream):
         return text
 
@@ -308,11 +428,11 @@ def colorize(text, color, *, stream=sys.stdout, bold=False):
 
 
 def print_report(status, rows, *, stream=sys.stdout, status_color=FG_GREEN):
-    """
-    Print a compact, aligned status report.
+    """Print a status title followed by ordered label/value rows.
 
-    The same shape is used for success, warning, and error output so users can
-    quickly find the status, the affected paths, and the useful counts.
+    The caller owns status text and row order. This helper supplies a common terminal
+    presentation for normal results and errors; errors explicitly pass stderr and a
+    red status color. It prints immediately and does not return an export payload.
     """
     print(colorize(REPORT_TITLE, FG_BLUE, stream=stream, bold=True), file=stream)
     print_kv("status", colorize(status, status_color, stream=stream), stream=stream)
@@ -322,14 +442,24 @@ def print_report(status, rows, *, stream=sys.stdout, status_color=FG_GREEN):
 
 
 def print_kv(label, value, *, stream=sys.stdout):
-    """Print one indented key/value line with a stable label width."""
+    """Print one report row with an indented, fixed-width label.
+
+    Both label and value are styled for the supplied stream, and values are
+    converted to text here. This is terminal/report formatting only; export files
+    use their own serializers and never pass through this function.
+    """
     label_text = colorize(f"{label:<10}", FG_MUTED, stream=stream)
     value_text = colorize(str(value), FG_VALUE, stream=stream)
     print(f"  {label_text} {value_text}", file=stream)
 
 
 def display_path(path):
-    """Return an absolute path string suitable for terminal reporting."""
+    """Return an expanded absolute path string for reports and JSON provenance.
+
+    Resolution is non-strict, so missing output paths can still be described in an
+    error. This may normalize symlinks and path components; use ``user_path`` when
+    the original path object is needed for actual work.
+    """
     return str(Path(path).expanduser().resolve(strict=False))
 
 
@@ -360,7 +490,12 @@ def default_output_path(als_path):
 
 
 def format_elapsed(started_at):
-    """Return elapsed processing time with stable CLI precision."""
+    """Format seconds elapsed since a perf_counter starting value.
+
+    The argument must come from ``time.perf_counter()``, not wall-clock time. The
+    three-decimal ``s`` suffix is part of the CLI report consumed by
+    ``scripts/benchmark_validation.py``.
+    """
     return f"{time.perf_counter() - started_at:.3f}s"
 
 
@@ -382,7 +517,12 @@ def strip_key_prefix(locator_name):
 
 
 def require_positive_bpm(bpm, context):
-    """Reject impossible tempo values before they reach logarithmic math."""
+    """Reject zero or negative BPM before division and logarithmic integration.
+
+    ``context`` labels the offending value in a ``LocatorToolError`` report. This
+    comparison is not a general finite-number validator; callers handling arbitrary
+    Python values must not assume it rejects NaN or infinity.
+    """
     if bpm <= 0:
         raise LocatorToolError(
             "Ableton file contains a tempo value that is zero or negative.",
@@ -431,12 +571,14 @@ def int_value(raw_value, default, context):
 
 
 def decode_time_signature_value(encoded_value):
-    """
-    Decode Ableton's packed main time-signature parameter value.
+    """Decode Live's observed packed meter enum into numerator and denominator.
 
-    Live stores the main time signature as a single enum value. The observed
-    range is 0..494, which maps to 99 possible numerators across five supported
-    denominators. For example, value 201 decodes to 4/4.
+    Observed nonnegative values 0 through 494 divide into groups of 99 numerators
+    for denominators 1, 2, 4, 8, and 16. Value 201 therefore means 4/4. The upper
+    index is checked and raises ``LocatorToolError`` when unsupported; this helper
+    does not explicitly validate the lower bound, so callers should supply values
+    from the observed enum range rather than treating it as an arbitrary integer
+    conversion API.
     """
     denominator_index, numerator_index = divmod(encoded_value, 99)
 
@@ -450,7 +592,13 @@ def decode_time_signature_value(encoded_value):
 
 
 def format_decimal(value, decimal_places=DEFAULT_METADATA_DECIMAL_PLACES):
-    """Format a metadata number compactly while preserving useful precision."""
+    """Render a metadata number with fixed rounding and no unnecessary zeroes.
+
+    The default is three decimal places regardless of the timestamp ``--precision``
+    option. Values that round very close to zero are normalized to positive zero,
+    avoiding labels such as ``-0``. The return value is text for TSV/CSV/Markdown;
+    JSON uses numeric values through ``json_value`` instead.
+    """
     rounded = round(value, decimal_places)
 
     if abs(rounded) < 10 ** (-decimal_places):
@@ -461,12 +609,13 @@ def format_decimal(value, decimal_places=DEFAULT_METADATA_DECIMAL_PLACES):
 
 
 def seconds_for_segment(b1, bpm1, b2, bpm2):
-    """
-    Calculate elapsed seconds between two beat positions.
+    """Integrate elapsed seconds over one forward quarter-note beat interval.
 
-    Constant tempo can use the direct beats * seconds-per-beat formula. A linear
-    ramp integrates 60 / bpm over the beat interval, which produces the
-    logarithmic expression below.
+    Both endpoint BPM values must be positive. A reversed or zero-length interval
+    returns zero after that validation. Equal BPM values use beats times seconds
+    per beat; differing values are modeled as a linear BPM ramp across beats.
+    Integrating 60/BPM then yields a logarithm rather than an arithmetic average.
+    The small equality tolerance avoids dividing by a nearly zero ramp slope.
     """
     require_positive_bpm(bpm1, "starting bpm")
     require_positive_bpm(bpm2, "ending bpm")
@@ -482,17 +631,23 @@ def seconds_for_segment(b1, bpm1, b2, bpm2):
 
 
 def parse_als_locator_data(als_path):
-    """
-    Extract tempo events and locator beats from an Ableton .als file.
+    """Open one ALS file and return its raw locator and timing collections.
 
-    Ableton .als files are commonly gzip-compressed XML, but some may be plain
-    XML. The magic bytes are more reliable than the file extension, so detection
-    is based on the first two bytes rather than on the name of the file. XML is
-    parsed as a stream so the script does not need to build a full in-memory
-    tree for large session files.
+    The result is ``(tempo_pairs, signature_events, manual_signature, locators)``.
+    Tempo pairs are ``(absolute_beat, bpm)`` values; both event collections preserve
+    source order and duplicates. The optional manual signature is Live's packed enum.
+    No sorting, beat-zero insertion, or locator normalization happens at this layer.
+
+    The two-byte gzip signature, rather than the extension, selects decompression.
+    Both the outer file and optional decompression stream close on success or error.
+    Missing files, permissions, gzip failures, malformed XML, and general I/O errors
+    become display-ready ``LocatorToolError`` instances. Numeric attribute failures
+    from the collector propagate in the same error type.
     """
     try:
         with als_path.open("rb") as als_file:
+            # Inspect the bytes without consuming them for the parser. Resetting to byte
+            # zero is required for both plain XML and gzip's header reader.
             first_two_bytes = als_file.read(2)
             als_file.seek(0)
 
@@ -501,6 +656,9 @@ def parse_als_locator_data(als_path):
                     return parse_als_xml_stream(gzipped_file)
 
             return parse_als_xml_stream(als_file)
+    # Translate expected operating-system/parser failures at the file boundary.
+    # The chained exception preserves technical context for library debugging,
+    # while main reports only the human-readable problem and detail rows.
     except FileNotFoundError as exc:
         raise LocatorToolError(
             "Ableton session file was not found.",
@@ -534,15 +692,36 @@ def parse_als_locator_data(als_path):
 
 
 class LocatorXMLCollector:
-    """Collect raw locator and timing data using a caller-owned XML path."""
+    """Collect raw locator and timing attributes from a caller-owned XML traversal.
+
+    This is the shared extraction state machine for the Expat reader in this module
+    and the ElementTree reader in ``extract_project_manifest.py``. It never owns an
+    XML tree or changes the path stack. The caller must append the current element
+    before ``start_element`` and leave it present through ``end_element``, then pop
+    it afterward. Calls must follow balanced XML document order on one traversal.
+
+    One automation envelope and one locator are tracked at a time. Candidate event
+    strings are buffered until the envelope target identifies whether they are tempo,
+    meter, or irrelevant automation. This assumes the envelope/locator structures
+    are not nested inside another instance of the same structure. Completed raw
+    records remain in source order; normalization belongs to the export layer.
+    """
 
     def __init__(self, path):
-        """Keep timing state without owning the caller's XML traversal."""
+        """Borrow the shared path list and initialize one traversal's mutable state.
+
+        ``path`` must be the live list the XML reader pushes and pops, not a copy of it.
+        The four result collections belong to this collector. Temporary candidate lists
+        are replaced for each automation envelope and released when it closes.
+        """
         self.path = path
         self.tempo_changes = []
         self.time_signature_changes = []
         self.time_signature_manual_value = None
         self.locator_sources = []
+        # The "inside" flags mark temporary container state, not the whole document.
+        # None means a field has not been seen yet; empty strings or beat zero can be
+        # actual values and must not be confused with that sentinel.
         self.state = {
             "inside_tempo_candidate": False,
             "tempo_candidate_pointee_id": None,
@@ -555,11 +734,21 @@ class LocatorXMLCollector:
         }
 
     def parent_is(self, tag_name):
-        """Return whether the current XML element has the requested parent."""
+        """Match the direct parent of the current element in the borrowed path.
+
+        The current element itself must already be the last list entry. The length
+        guard permits calls while traversing the document root without negative-index
+        lookups accidentally matching unrelated ancestors.
+        """
         return len(self.path) >= 2 and self.path[-2] == tag_name
 
     def parent_chain_is(self, parent_name, grandparent_name):
-        """Match the current element's parent and grandparent tags."""
+        """Match the immediate parent and grandparent of the current XML element.
+
+        Both ancestry checks are necessary because common names such as ``Events`` occur
+        in many unrelated Live structures. A matching tag alone does not identify tempo
+        or meter automation.
+        """
         return (
             len(self.path) >= 3
             and self.path[-2] == parent_name
@@ -567,7 +756,12 @@ class LocatorXMLCollector:
         )
 
     def at_main_time_signature_manual(self):
-        """Return whether the path targets MainTrack's manual time signature."""
+        """Match the observed MainTrack mixer path for a manual meter value.
+
+        Other devices also contain ``Manual`` parameters. The full five-tag suffix keeps
+        those unrelated values out of the global time-signature fallback. This matches
+        ``MainTrack`` specifically rather than inferring older or alternate layouts.
+        """
         return (
             len(self.path) >= 5
             and self.path[-5] == "MainTrack"
@@ -578,12 +772,17 @@ class LocatorXMLCollector:
         )
 
     def start_element(self, name, attrs):
-        """
-        Collect relevant attributes when an XML element opens.
+        """Record timing-relevant attributes after the caller has pushed this tag.
 
-        The callback deliberately records only candidate automation and locator
-        state. Container-close handling decides when a complete record is safe
-        to append to the exported collections.
+        The allow-list makes unrelated elements cheap to ignore. Automation events keep
+        raw strings until their enclosing envelope closes, because its target can be
+        serialized after its events. Only selected tempo/meter events are numerically
+        validated; malformed values in unrelated device automation are discarded.
+
+        Locator children supply the first encountered name and time while a locator is
+        active. Missing values get defaults when the locator closes. This callback can
+        raise ``LocatorToolError`` for invalid relevant numeric attributes; the manifest
+        caller deliberately catches timing failures and falls back to zero counts.
         """
         if name not in LOCATOR_XML_INTERESTING_TAGS:
             return
@@ -620,6 +819,8 @@ class LocatorXMLCollector:
                 )
                 return
 
+        # The manual meter is a fallback, not an automation event to be counted.
+        # Only the observed MainTrack mixer suffix supplies this global value.
         if name == "Manual" and self.at_main_time_signature_manual():
             self.time_signature_manual_value = int_value(
                 attrs.get("Value"),
@@ -628,6 +829,8 @@ class LocatorXMLCollector:
             )
             return
 
+        # Start fresh for each locator. The first Name and Time encountered below
+        # this container win; defaults are applied only after the closing tag.
         if name == "Locator":
             self.state["inside_locator"] = True
             self.state["locator_id"] = attrs.get("Id", "")
@@ -647,7 +850,18 @@ class LocatorXMLCollector:
             )
 
     def end_element(self, name):
-        """Finalize complete automation or locator records as containers close."""
+        """Finalize the active envelope or locator before the caller pops its path.
+
+        Envelope target IDs select float tempo events or enum meter events; all other
+        candidate lists are dropped without parsing their values. Relevant values are
+        validated here and appended without deduplication. Resetting candidate state
+        before the next sibling is essential to prevent one device's automation from
+        leaking into another.
+
+        A locator is emitted even when it lacks optional fields: empty identity, beat
+        zero, and ``Unnamed Locator`` are the existing defaults. The emitted source is
+        immutable, and temporary locator state is cleared for the next one.
+        """
         if name == "AutomationEnvelope":
             # Only the target IDs used by Live's tempo and time-signature
             # automation are meaningful to locator timing; other envelopes drop.
@@ -677,6 +891,9 @@ class LocatorXMLCollector:
                         TimeSignatureEvent(beat, numerator, denominator)
                     )
 
+            # Discard all temporary candidates, including events from irrelevant
+            # envelopes. Keeping any of these lists would retain unnecessary automation
+            # data and risk reusing it when the next sibling envelope opens.
             self.state["inside_tempo_candidate"] = False
             self.state["tempo_candidate_pointee_id"] = None
             self.state["tempo_candidate_float_events"] = None
@@ -690,13 +907,21 @@ class LocatorXMLCollector:
                     self.state["locator_name"] or "Unnamed Locator",
                 )
             )
+            # The frozen source record now owns the collected scalar values. Clear
+            # all mutable locator fields so missing children in the next locator do not
+            # inherit a sibling's name or beat.
             self.state["inside_locator"] = False
             self.state["locator_id"] = None
             self.state["locator_name"] = None
             self.state["locator_beat"] = None
 
     def result(self):
-        """Return raw timing events, manual signature, and locator sources."""
+        """Return the four raw result collections after traversal finishes.
+
+        The lists are the collector's own mutable objects, not copies or normalized
+        snapshots. Callers should finish feeding XML before consuming them and should
+        use ``extract_locator_data`` when export-ready ordering and defaults are needed.
+        """
         return (
             self.tempo_changes,
             self.time_signature_changes,
@@ -706,7 +931,17 @@ class LocatorXMLCollector:
 
 
 def parse_als_xml_stream(xml_stream, chunk_size=LOCATOR_XML_READ_CHUNK_SIZE):
-    """Stream raw locator and timing data without retaining the XML tree."""
+    """Stream bytes into the shared collector without retaining an XML tree.
+
+    ``xml_stream`` must provide binary ``read`` operations and remain open for this
+    call; its owner closes it. ``chunk_size`` is the read batch size in bytes, not a
+    limit on document size, and should be positive. The collector needs ancestry
+    only, so this parser retains a stack of tag names rather than XML elements.
+
+    The final empty parse signals end-of-document to Expat, catching incomplete XML
+    that would otherwise appear to end successfully at a chunk boundary. Parser and
+    numeric errors propagate to ``parse_als_locator_data`` or the importing caller.
+    """
     path = []
     collector = LocatorXMLCollector(path)
 
@@ -722,25 +957,38 @@ def parse_als_xml_stream(xml_stream, chunk_size=LOCATOR_XML_READ_CHUNK_SIZE):
             collector.end_element(name)
         path.pop()
 
+    # The callback adapter owns stack changes; the shared collector only reads
+    # that stack. This is the same ownership rule the manifest reader follows.
     parser = expat.ParserCreate()
     parser.StartElementHandler = start_element
     parser.EndElementHandler = end_element
     for chunk in iter(lambda: xml_stream.read(chunk_size), b""):
         parser.Parse(chunk, False)
+    # Mark the final chunk explicitly. EOF alone does not tell Expat that an
+    # unfinished document should now be rejected.
     parser.Parse(b"", True)
     return collector.result()
 
 
 def format_timestamp(total_seconds, precision=0):
-    """
-    Format seconds as MM:SS or MM:SS.sss depending on precision.
+    """Format display seconds as MM:SS or MM:SS with fractional seconds.
 
-    precision=0 intentionally rounds up to the next whole second, preserving the
-    behavior of the original script. Negative values are clamped to zero because
-    timestamps before 00:00 are not useful in TSV or Mixcloud output.
+    Negative values clamp to zero only for presentation; callers retain raw seconds
+    elsewhere. At precision zero, the historical behavior rounds upward with ceil,
+    not to the nearest second. Positive precision uses normal rounding and enough
+    zero-padding to keep the seconds field aligned. The CLI requires nonnegative
+    precision; direct callers are responsible for supplying a valid value.
+
+    Minutes are not reduced modulo 60, so an hour remains a minute-oriented tracklist
+    time. Other import formats use their own formatters instead of changing this
+    shared TSV/Mixcloud behavior.
     """
+    # Clamp only the human-facing timestamp. Do not push this clamp back into
+    # row construction: interval math and semantic signatures need raw seconds.
     total_seconds = max(0.0, total_seconds)
 
+    # The whole-second tracklist convention is intentionally asymmetric with
+    # fractional precision. Changing ceil to round would alter existing exports.
     if precision == 0:
         total_whole_seconds = math.ceil(total_seconds)
 
@@ -830,7 +1078,12 @@ def format_cue_time(total_seconds):
 
 
 def single_line_text(raw_text):
-    """Collapse user-facing labels into one safe line for cue-style formats."""
+    """Collapse line breaks in a label into spaces for line-oriented exports.
+
+    Only split-line boundaries are normalized; ordinary internal whitespace is
+    preserved. Writers choose whether to use this helper, so its presence does not
+    mean every export format sanitizes locator names in the same way.
+    """
     return " ".join(str(raw_text).splitlines())
 
 
@@ -857,7 +1110,12 @@ def cue_quoted_text(raw_text):
 
 
 def markdown_table_cell(raw_value):
-    """Escape one value for a simple GitHub-flavored Markdown table cell."""
+    """Escape a value for the simple Markdown tables emitted by this module.
+
+    Line breaks collapse to spaces first, then backslashes and pipe separators are
+    escaped. This protects table structure without treating the locator label as
+    Markdown markup. Other HTML/Markdown constructs are not fully sanitized here.
+    """
     text = single_line_text(raw_value)
     text = text.replace("\\", "\\\\")
     text = text.replace("|", "\\|")
@@ -865,17 +1123,20 @@ def markdown_table_cell(raw_value):
 
 
 def midi_variable_length_quantity(value):
-    """
-    Encode an integer as a MIDI variable-length quantity.
+    """Encode a nonnegative MIDI quantity as a sequence of seven-bit groups.
 
-    Standard MIDI delta times and meta-event lengths use this compact base-128
-    representation. Values here are small, but the full encoding keeps the
-    writer correct for long sessions.
+    Inputs are coerced to integers and clamped at zero. The low seven bits of each
+    byte carry data; the high bit marks that another byte follows. Groups are built
+    from least significant to most significant and inserted at the front so the
+    result uses MIDI's most-significant-group-first representation. No explicit
+    upper bound is enforced here.
     """
     value = max(0, int(value))
     bytes_out = [value & 0x7F]
     value >>= 7
 
+    # Prepend earlier seven-bit groups with their continuation flag set.
+    # The final group already in the list has no continuation flag.
     while value:
         bytes_out.insert(0, (value & 0x7F) | 0x80)
         value >>= 7
@@ -884,7 +1145,13 @@ def midi_variable_length_quantity(value):
 
 
 def midi_meta_event(delta_ticks, meta_type, payload=b""):
-    """Build one Standard MIDI meta event with a variable-length delta time."""
+    """Build delta-time, meta-event type, payload length, and payload bytes.
+
+    ``delta_ticks`` is relative to the previous event in this MIDI track, not an
+    absolute song position. ``meta_type`` must fit in one byte; ``payload`` must be
+    convertible to bytes. Length and delta use MIDI variable-length quantities, so
+    Unicode text lengths are measured after UTF-8 encoding by the caller.
+    """
     payload = bytes(payload)
 
     return b"".join(
@@ -899,17 +1166,32 @@ def midi_meta_event(delta_ticks, meta_type, payload=b""):
 
 
 def midi_text_payload(raw_text):
-    """Encode one MIDI marker/track-name text payload."""
+    """Encode a single-line marker or track name as UTF-8 payload bytes.
+
+    Newlines are collapsed before encoding because a label remains one logical
+    marker even when its Live name spans several lines. The enclosing MIDI event
+    stores the resulting byte length rather than a character count.
+    """
     return single_line_text(raw_text).encode("utf-8")
 
 
 def midi_tick_for_beat(beat):
-    """Convert an Ableton beat position to a Standard MIDI tick position."""
+    """Round absolute quarter-note beats onto the file's 480-tick grid.
+
+    Positions before arrangement beat zero are clamped to tick zero. This uses source
+    beats rather than normalized output seconds, so the text-export offset and
+    rendered-tracklist origin do not move MIDI markers.
+    """
     return max(0, int(round(beat * MIDI_TICKS_PER_QUARTER_NOTE)))
 
 
 def midi_tempo_payload(bpm):
-    """Encode BPM as a MIDI set-tempo payload."""
+    """Encode positive BPM as a three-byte microseconds-per-quarter value.
+
+    MIDI represents tempo inversely, so 120 BPM becomes 500000 microseconds per
+    quarter note. Values are rounded and clamped to the three-byte field's usable
+    range; extremely slow or fast tempos therefore saturate rather than overflowing.
+    """
     require_positive_bpm(bpm, "midi tempo bpm")
     microseconds_per_quarter = int(round(60_000_000 / bpm))
     clamped_value = min(max(1, microseconds_per_quarter), 0xFFFFFF)
@@ -917,8 +1199,16 @@ def midi_tempo_payload(bpm):
 
 
 def midi_time_signature_payload(time_signature_event):
-    """Encode an Ableton time signature as a MIDI time-signature payload."""
+    """Encode a meter into the four-byte MIDI time-signature payload.
+
+    The denominator byte contains a power-of-two index, not the denominator itself.
+    Only entries in ``TIME_SIGNATURE_DENOMINATORS`` are accepted; unsupported values
+    raise ``LocatorToolError``. Numerators are coerced and clamped to one byte, while
+    metronome and thirty-second-note fields use the module's fixed defaults.
+    """
     try:
+        # A denominator such as eight is encoded as the exponent three, not the
+        # literal eight. The allowed sequence's index supplies that exponent.
         denominator_power = TIME_SIGNATURE_DENOMINATORS.index(
             time_signature_event.denominator
         )
@@ -940,7 +1230,16 @@ def midi_time_signature_payload(time_signature_event):
 
 
 def normalized_tempo_events(tempo_changes):
-    """Return sorted tempo events with a definite active tempo at beat zero."""
+    """Create a sorted, unique-beat tempo map with a definite beat-zero anchor.
+
+    Raw source events may include a far-negative initialization point. The last
+    source-ordered event at or before zero determines beat-zero BPM; absent such an
+    event, 120 BPM is used. Future events are sorted, and the last event at a shared
+    beat wins. The raw input is not mutated. Call this before constructing the beat
+    converter or BPM lookup, which require a nonempty, ordered map.
+    """
+    # A set without automation still needs an anchor for every downstream
+    # lookup; otherwise binary searches would have no valid initial segment.
     if not tempo_changes:
         return [(0.0, DEFAULT_BPM)]
 
@@ -948,6 +1247,8 @@ def normalized_tempo_events(tempo_changes):
     active_at_zero = (0.0, DEFAULT_BPM)
     future_changes = []
 
+    # Collapse initialization and pre-zero points into the tempo active at
+    # arrangement zero. Stable sorting keeps source order for duplicate beats.
     for beat, bpm in sorted_changes:
         if beat <= 0:
             active_at_zero = (0.0, bpm)
@@ -956,6 +1257,8 @@ def normalized_tempo_events(tempo_changes):
 
     normalized_events = [active_at_zero]
 
+    # Replacing the last element makes duplicate-beat events deterministic
+    # and avoids zero-length segments in the interpolation functions.
     for beat, bpm in future_changes:
         if normalized_events[-1][0] == beat:
             normalized_events[-1] = (beat, bpm)
@@ -966,14 +1269,16 @@ def normalized_tempo_events(tempo_changes):
 
 
 def normalized_time_signature_events(time_signature_changes, manual_value):
-    """
-    Return sorted time signature events with a definite event at beat zero.
+    """Create a sorted meter map with a definite event at beat zero.
 
-    Ableton represents the initial time signature either as the main manual
-    value, an automation enum event far before the arrangement, or both. For
-    position calculations, any pre-zero value is treated as the active signature
-    at beat zero.
+    The packed manual value supplies the initial fallback, defaulting to 4/4. The
+    last raw event at or before zero overrides it. Later events are sorted, with the
+    last source-ordered event at a duplicate beat winning. Raw pre-zero and duplicate
+    event counts must be computed before this normalization, as the manifest does.
+    The caller receives new ``TimeSignatureEvent`` objects for the beat-zero anchor.
     """
+    # The manual fallback guarantees a meter even when no meter automation
+    # exists. Actual pre-zero events below can still override this starting value.
     if manual_value is None:
         manual_value = DEFAULT_TIME_SIGNATURE_VALUE
 
@@ -990,6 +1295,8 @@ def normalized_time_signature_events(time_signature_changes, manual_value):
 
     normalized_events = [active_at_zero]
 
+    # Resolve same-beat changes before position lookup. Retaining both would
+    # make section-start bar calculations depend on a zero-length section.
     for event in future_changes:
         if normalized_events[-1].beat == event.beat:
             normalized_events[-1] = event
@@ -1000,17 +1307,25 @@ def normalized_time_signature_events(time_signature_changes, manual_value):
 
 
 def build_beat_to_seconds_converter(tempo_changes):
-    """
-    Create a converter that maps Ableton beat positions to elapsed seconds.
+    """Prepare a reusable conversion from absolute beats to elapsed seconds.
 
-    The converter integrates over every tempo segment once, caches the elapsed
-    seconds at each tempo event, then uses those cached anchors to convert
-    arbitrary locator beats efficiently.
+    ``tempo_changes`` must be a nonempty, sorted, unique-beat sequence, normally from
+    ``normalized_tempo_events``; its first beat anchors elapsed second zero. Endpoint
+    BPM values must be positive. The returned closure captures the map and its cached
+    cumulative seconds, so the caller must not mutate the map afterward.
+
+    Preparation integrates each complete ramp once. Each later lookup uses binary
+    search plus at most one partial integration, avoiding a full scan for every
+    locator. Before the first anchor and after the last, tempo stays constant at
+    that boundary's BPM. With a normalized map, negative pre-roll beats therefore
+    produce negative absolute seconds rather than being discarded.
     """
     beat_positions = [beat for beat, _bpm in tempo_changes]
     seconds_at_beat = [0.0]
     total_seconds = 0.0
 
+    # Integrate complete segments once. seconds_at_beat[i] is the exact
+    # elapsed-time anchor corresponding to tempo_changes[i].
     for index in range(1, len(tempo_changes)):
         previous_beat, previous_bpm = tempo_changes[index - 1]
         current_beat, current_bpm = tempo_changes[index]
@@ -1024,13 +1339,22 @@ def build_beat_to_seconds_converter(tempo_changes):
         seconds_at_beat.append(total_seconds)
 
     def beat_to_seconds(beat):
-        """Convert one beat using cached anchors and linear-tempo integration."""
+        """Convert one absolute beat using cached complete-segment integrals.
+
+        Exact event beats return their cached seconds. Points inside a ramp integrate
+        only from its start to the queried beat, using BPM interpolated in beat space.
+        The first/last branches extrapolate at constant boundary tempo.
+        """
         first_beat, first_bpm = tempo_changes[0]
 
+        # The normalized first event is beat zero. Holding its tempo backward
+        # supports pre-roll while allowing negative absolute seconds.
         if beat <= first_beat:
             require_positive_bpm(first_bpm, "first tempo event bpm")
             return (beat - first_beat) * (60.0 / first_bpm)
 
+        # A left-biased search exposes exact event boundaries separately from
+        # interior ramp points. Cached boundary seconds avoid recomputing a segment.
         next_event_index = bisect.bisect_left(beat_positions, beat)
 
         if (
@@ -1039,6 +1363,8 @@ def build_beat_to_seconds_converter(tempo_changes):
         ):
             return seconds_at_beat[next_event_index]
 
+        # There is no future endpoint to define a ramp beyond the final event,
+        # so extrapolate using the last BPM as a constant.
         if next_event_index == len(tempo_changes):
             last_beat, last_bpm = tempo_changes[-1]
             require_positive_bpm(last_bpm, "last tempo event bpm")
@@ -1054,6 +1380,8 @@ def build_beat_to_seconds_converter(tempo_changes):
                 60.0 / segment_start_bpm
             )
 
+        # Interpolate the BPM at the query beat first, then integrate only this
+        # partial ramp. Averaging endpoint seconds would give different timing.
         slope = (segment_end_bpm - segment_start_bpm) / (
             segment_end_beat - segment_start_beat
         )
@@ -1069,22 +1397,29 @@ def build_beat_to_seconds_converter(tempo_changes):
 
 
 def build_tempo_at_beat_lookup(tempo_changes):
-    """
-    Create a lookup that returns the active/interpolated tempo at a beat.
+    """Prepare a BPM lookup using the same linear-ramp model as time conversion.
 
-    Tempo automation in Live is linear between float events. This mirrors the
-    same ramp behavior used by the seconds converter, but returns BPM instead
-    of elapsed time.
+    Supply the nonempty, sorted, unique-beat result of ``normalized_tempo_events``
+    and do not mutate it while the closure is in use. The model linearly interpolates
+    BPM between float-event endpoints; it does not read automation curve shapes.
+    Outside the event range it holds the nearest endpoint BPM constant.
     """
     beat_positions = [beat for beat, _bpm in tempo_changes]
 
     def tempo_at_beat(beat):
-        """Return the active or linearly interpolated BPM at one beat."""
+        """Return boundary BPM or linearly interpolated BPM at one absolute beat.
+
+        A right-biased search makes an event exactly at the query beat the active segment
+        start. The zero-span guard is defensive for duplicate positions even though the
+        normalization contract removes them.
+        """
         first_beat, first_bpm = tempo_changes[0]
 
         if beat <= first_beat:
             return first_bpm
 
+        # At an exact event beat, search to its right so the matching event is
+        # the active start rather than the previous segment's future endpoint.
         next_event_index = bisect.bisect_right(beat_positions, beat)
 
         if next_event_index == len(tempo_changes):
@@ -1108,26 +1443,44 @@ def build_tempo_at_beat_lookup(tempo_changes):
 
 
 def beats_per_bar(time_signature_event):
-    """Return the number of Ableton quarter-note beats in one bar."""
+    """Return a bar's length in Ableton quarter-note beat units.
+
+    The numerator counts displayed beats, whose length is 4/denominator quarter
+    notes. Thus 6/8 occupies three Ableton beats even though Live displays six beat
+    numbers within that bar.
+    """
     return time_signature_event.numerator * (4.0 / time_signature_event.denominator)
 
 
 def beat_unit_size(time_signature_event):
-    """Return the size of one displayed beat in Ableton quarter-note beats."""
+    """Return one displayed beat's length in quarter-note units.
+
+    This differs from a fixed quarter note when the meter denominator is not four;
+    position formatting must use it to distinguish displayed beats from source XML
+    beat coordinates.
+    """
     return 4.0 / time_signature_event.denominator
 
 
 def build_time_signature_context(time_signature_events):
-    """
-    Create lookups for musical position and active time signature.
+    """Prepare musical-position lookups for a normalized meter map.
 
-    Ableton beat zero displays as bar 1, beat 1, sixteenth 1. Time signature
-    events start new sections; each section tracks the bar number that was
-    current when the section began.
+    Supply a nonempty, sorted, unique-beat sequence starting at zero, normally from
+    ``normalized_time_signature_events``. The closure captures it and precomputed
+    section-start positions, so callers must not mutate the sequence afterward.
+
+    Bar, displayed beat, and sixteenth indices are one-based. Meter changes carry
+    forward the number of complete previous-section bars, using floor rather than
+    rounding up a partial bar. Within a section, sixteenths always occupy one quarter
+    of an Ableton beat. Small epsilons avoid placing an exact boundary in the prior
+    bar because of floating-point error. Queries before a section's start clamp its
+    musical offset to zero, even though absolute-second conversion retains pre-roll.
     """
     event_beats = [event.beat for event in time_signature_events]
     section_start_bars = [1]
 
+    # Carry whole completed bars forward between meter sections. A change
+    # partway through a bar contributes no additional rounded-up bar here.
     for index in range(1, len(time_signature_events)):
         previous_event = time_signature_events[index - 1]
         previous_start_bar = section_start_bars[index - 1]
@@ -1138,13 +1491,24 @@ def build_time_signature_context(time_signature_events):
         section_start_bars.append(previous_start_bar + bars_since_previous)
 
     def event_index_at_beat(beat):
-        """Return the index of the time signature active at one beat."""
+        """Find the latest meter event at or before a beat, with index zero as fallback.
+
+        The right-biased search applies a meter change at its exact beat. Negative query
+        beats still use the normalized map's initial event.
+        """
         return max(0, bisect.bisect_right(event_beats, beat) - 1)
 
     def position_parts_at_beat(beat):
-        """Return signature index, bar, displayed beat, and sixteenth position."""
+        """Calculate the active section and one-based musical-position components.
+
+        Complete bars are removed first, then displayed beats, leaving a remainder for
+        the sixteenth index. This order keeps numerator/denominator changes local to
+        their section instead of applying the newest meter to the entire arrangement.
+        """
         event_index = event_index_at_beat(beat)
         event = time_signature_events[event_index]
+        # Musical display positions clamp before the initial section to bar 1.
+        # This does not change the separate negative pre-roll second coordinate.
         section_offset = max(0.0, beat - event.beat)
         bar_length = beats_per_bar(event)
         displayed_beat_size = beat_unit_size(event)
@@ -1157,14 +1521,22 @@ def build_time_signature_context(time_signature_events):
         beat_remainder = beat_offset_in_bar - (
             (displayed_beat - 1) * displayed_beat_size
         )
+        # The smallest display unit is a fixed sixteenth note: one quarter of
+        # an Ableton beat, even when the displayed beat's denominator changes.
         sixteenth = math.floor(beat_remainder / 0.25 + 1e-9) + 1
 
         return event_index, bar_number, displayed_beat, sixteenth
 
     def format_position_parts(bar_number, displayed_beat, sixteenth):
-        """Format musical position parts using Ableton's bar.beat.sixteenth form."""
+        """Join already computed one-based components in Live's display notation.
+
+        This only formats integer position parts; it does not normalize beats or repair
+        invalid meter values. Call ``position_parts_at_beat`` to perform those steps.
+        """
         return f"{bar_number}.{displayed_beat}.{sixteenth}"
 
+    # Format section starts once rather than rebuilding the same string
+    # for every locator that falls within a section.
     section_start_positions = []
 
     for event in time_signature_events:
@@ -1176,7 +1548,11 @@ def build_time_signature_context(time_signature_events):
         )
 
     def context_at_beat(beat):
-        """Build the complete active time-signature context for one beat."""
+        """Return the position and active meter metadata for one source beat.
+
+        The section-start display string is reused from the prepared cache. It must not
+        be replaced by the current position: exporters expose both meanings separately.
+        """
         event_index, bar_number, displayed_beat, sixteenth = position_parts_at_beat(beat)
         event = time_signature_events[event_index]
 
@@ -1199,15 +1575,25 @@ def extract_locator_data(
     strip_keys=False,
     track_number_offset=0,
 ):
-    """
-    Extract locators, export fields, and the session timing map.
+    """Parse a set once and compute sorted locator rows plus normalized timing maps.
 
-    The output timestamp remains the familiar normalized time plus any user
-    offset. Metadata columns keep their own meanings: absolute values refer to
-    the session timeline, and normalized_seconds excludes the user offset. The
-    normalized tempo and time-signature events travel with the rows so optional
-    export formats can reuse the already parsed ALS timing data instead of
-    reading the session file a second time.
+    ``als_path`` must be a pathlib.Path or provide the same binary-open interface.
+    ``add_offset`` is seconds added only after the earliest locator has become zero;
+    ``strip_keys`` changes exported labels, not source positions or identities.
+    ``track_number_offset`` shifts the one-based sorted export numbering; the CLI
+    permits -1 or greater, while direct callers are responsible for that contract.
+
+    The sequence is raw parsing, map normalization, lookup preparation, source-row
+    calculation, chronological sorting, then neighbor/number assignment. All row
+    metadata is calculated even when a writer selects only some columns. Neighbor
+    intervals use unrounded absolute seconds, making them independent of displayed
+    precision, normalization, and ordinary output offsets.
+
+    An empty set still returns valid default timing maps and an empty row list.
+    Otherwise the first row has no previous interval and the final row has no next
+    locator or known duration. Text writers clamp negative display times, but raw
+    absolute seconds and differences remain intact. Parsing and numeric errors
+    propagate as ``LocatorToolError``; this function does not write any files.
     """
     (
         raw_tempo_changes,
@@ -1215,6 +1601,8 @@ def extract_locator_data(
         manual_time_signature_value,
         locator_sources,
     ) = parse_als_locator_data(als_path)
+    # Normalize maps before building closures: each lookup requires a valid
+    # beat-zero anchor and unique, sorted future event positions.
     tempo_changes = normalized_tempo_events(raw_tempo_changes)
     time_signature_events = normalized_time_signature_events(
         raw_time_signature_changes,
@@ -1229,6 +1617,8 @@ def extract_locator_data(
     prepared_locators = []
     earliest_seconds = float("inf")
 
+    # Compute source-coordinate metadata first. The normalization origin is
+    # unknown until every locator, including any negative pre-roll, is examined.
     for locator_source in locator_sources:
         name = locator_source.name
 
@@ -1249,6 +1639,8 @@ def extract_locator_data(
             }
         )
 
+    # Avoid subtracting the infinity sentinel when no locator exists. Timing
+    # maps are still useful to library callers even with an empty row list.
     if not prepared_locators:
         return LocatorExtractionResult(
             rows=[],
@@ -1258,6 +1650,8 @@ def extract_locator_data(
 
     rows = []
 
+    # Only this stage moves the exported origin. Absolute positions and
+    # musical metadata remain tied to the original arrangement coordinate.
     for prepared_locator in prepared_locators:
         source = prepared_locator["source"]
         normalized_seconds = prepared_locator["absolute_seconds"] - earliest_seconds
@@ -1283,8 +1677,14 @@ def extract_locator_data(
             )
         )
 
+    # Python's stable sort preserves source order for coincident locators.
+    # Numbering and adjacency must wait until this ordering is final.
     rows.sort(key=lambda item: item.output_seconds)
 
+    # The enumeration is one-based: rows[index] is the next item, while
+    # rows[index - 2] is the previous one. Bounds checks leave endpoint neighbors
+    # unknown instead of inventing a song ending. Differences use unrounded
+    # absolute seconds, so output offsets and timestamp rounding cannot leak in.
     numbered_rows = [
         replace(
             row,
@@ -1347,7 +1747,12 @@ def extract_locators_with_ramps(als_path, add_offset=0.0, strip_keys=False):
 
 
 def ensure_parent_directory(path):
-    """Fail early with a clear message when the output directory is missing."""
+    """Reject a missing output parent without creating directories.
+
+    This check precedes file opening in each writer. Existing destinations may be
+    replaced, and later write/permission errors are handled by the writer's own
+    ``LocatorToolError`` conversion. The check does not make writing transactional.
+    """
     parent = path.parent
 
     if parent and not parent.exists():
@@ -1358,7 +1763,12 @@ def ensure_parent_directory(path):
 
 
 def column_header(column_name, time_header, label_header):
-    """Return the TSV heading label for a selected export column."""
+    """Return the selected field's heading, honoring custom time and label text.
+
+    Only the ``time`` and ``label`` headings are customizable. Other headings come
+    from ``COLUMN_HEADERS`` and require a validated canonical column name; unknown
+    keys here are a programmer error rather than a CLI alias-conversion path.
+    """
     if column_name == "time":
         return time_header
 
@@ -1369,7 +1779,17 @@ def column_header(column_name, time_header, label_header):
 
 
 def tsv_value(row, column_name, precision=0):
-    """Format one selected column for TSV output."""
+    """Render one canonical row field as text for TSV, CSV, or Markdown.
+
+    ``precision`` affects only the formatted ``time`` field. Metadata numbers use
+    ``DEFAULT_METADATA_DECIMAL_PLACES`` through ``format_decimal``. Optional neighbor
+    values become empty strings, preserving the distinction between unknown and a
+    known zero-second interval. Labels are returned unchanged here; quoting or
+    escaping, when provided, belongs to the chosen writer.
+
+    Unknown canonical names raise ``LocatorToolError``. Keep this dispatch aligned
+    with ``json_value`` and ``ALL_TSV_COLUMNS`` when adding a field.
+    """
     if column_name == "time":
         return format_timestamp(row.output_seconds, precision=precision)
 
@@ -1420,7 +1840,17 @@ def tsv_value(row, column_name, precision=0):
 
 
 def json_value(row, column_name, precision=0):
-    """Return one selected column as a JSON-friendly value."""
+    """Return a canonical row field with JSON-appropriate types and missing values.
+
+    Numeric metadata stays numeric, while display timestamps and musical positions
+    remain strings. All-digit locator IDs become integers; nonnumeric identities
+    remain strings. Unknown neighbor values stay ``None`` and serialize to null,
+    while known zero durations remain numeric zero. ``precision`` affects the display
+    timestamp; other floats use the shared metadata decimal precision.
+
+    Keep the selected-field coverage parallel with ``tsv_value``. Unknown names
+    raise ``LocatorToolError`` instead of silently omitting data.
+    """
     if column_name == "time":
         return format_timestamp(row.output_seconds, precision=precision)
 
@@ -1479,11 +1909,25 @@ def write_tsv(
     label_header=DEFAULT_LABEL_HEADER,
     include_heading_row=True,
 ):
-    """Write locators to a tab-separated file."""
+    """Replace a UTF-8 tab-separated export using the selected row columns.
+
+    ``rows`` must already be in the desired order, and ``columns`` must contain
+    canonical names. Headings are optional; custom text affects only time/label
+    headings. This legacy writer joins raw cells with tabs and does not quote embedded
+    tabs or line breaks in names. Consumers requiring CSV-style quoting should use
+    ``write_csv_export``.
+
+    All text lines are collected before ``writelines`` to batch I/O. The file itself
+    is opened first, so a serialization/write failure can leave a truncated output.
+    The parent must already exist. Context-manager cleanup closes the file, and
+    permission/general I/O failures become ``LocatorToolError``.
+    """
     ensure_parent_directory(output_tsv)
 
     try:
         with output_tsv.open("w", encoding="utf-8") as out:
+            # Batch the small locator report in memory before issuing the final
+            # write. This optimizes output calls, not parsing, and is not an atomic save.
             lines = []
 
             if include_heading_row:
@@ -1522,17 +1966,23 @@ def write_csv_export(
     label_header=DEFAULT_LABEL_HEADER,
     include_heading_row=True,
 ):
-    """
-    Write locators to a normal comma-separated CSV file.
+    """Replace a comma-separated export mirroring TSV field selection and headings.
 
-    This intentionally mirrors TSV column selection and heading behavior. It is
-    separate from Adobe Audition marker export, whose .csv filename convention
-    still contains tab-separated marker rows.
+    The CSV writer handles quotes, commas, and embedded newlines in field values;
+    ``newline=""`` prevents platform newline translation from interfering with it.
+    Values still come from ``tsv_value``, preserving shared numeric formatting and
+    blank unknown neighbor fields. This is separate from Audition's tab-delimited
+    marker format despite that format's conventional .csv extension.
+
+    The parent must already exist. The destination is opened directly and replaced,
+    not staged atomically; expected file errors become ``LocatorToolError``.
     """
     ensure_parent_directory(output_csv)
 
     try:
         with output_csv.open("w", encoding="utf-8", newline="") as out:
+            # Let the CSV library escape commas, quotes, and line breaks. Reusing
+            # tsv_value controls cell contents without inheriting TSV's raw tab joining.
             writer = csv.writer(out, lineterminator="\n")
 
             if include_heading_row:
@@ -1563,14 +2013,13 @@ def write_csv_export(
 
 
 def write_mixcloud_tracklist(rows, mixcloud_path):
-    """
-    Write a Mixcloud-compatible tracklist.
+    """Replace a Mixcloud paste-style tracklist with whole-second display times.
 
-    Mixcloud marker paste format is intentionally simple:
-      MM:SS Track Name
-
-    Mixcloud does not need decimal seconds, so this always uses whole-second
-    timestamps no matter which TSV precision the caller selected.
+    Each row is written as ``MM:SS Track Name`` using ``output_seconds`` and the
+    precision-zero ceiling behavior in ``format_timestamp``. Table precision and
+    selected metadata columns have no effect on this fixed format. Locator labels
+    are inserted as stored in the export row without extra line-break cleanup.
+    The parent directory must exist; expected file errors become ``LocatorToolError``.
     """
     ensure_parent_directory(mixcloud_path)
 
@@ -1596,12 +2045,14 @@ def write_mixcloud_tracklist(rows, mixcloud_path):
 
 
 def write_audition_markers(rows, audition_path):
-    """
-    Write an Adobe Audition marker import file.
+    """Replace an Adobe Audition marker table with one point marker per locator.
 
-    Audition exposes this as a marker CSV workflow, but the practical import
-    format is a tab-separated marker table. Each Ableton locator maps cleanly to
-    a point marker, so exported rows use zero duration and the Cue marker type.
+    The .csv filename convention uses tab-separated cells and a fixed heading order.
+    The CSV module quotes cells as needed. Start times come from normalized/offset
+    ``output_seconds``, formatted in integer milliseconds. Every duration is zero and
+    every type is Cue: the optional locator section duration does not turn these
+    point markers into ranges. Expected file errors become ``LocatorToolError``;
+    the parent directory must already exist.
     """
     ensure_parent_directory(audition_path)
 
@@ -1612,6 +2063,8 @@ def write_audition_markers(rows, audition_path):
                 delimiter="\t",
                 lineterminator="\n",
             )
+            # Audition expects this fixed six-column schema, not the user's
+            # optional metadata selection used by ordinary table exports.
             writer.writerow(AUDITION_MARKER_HEADERS)
 
             for row in rows:
@@ -1638,12 +2091,13 @@ def write_audition_markers(rows, audition_path):
 
 
 def write_reaper_markers(rows, reaper_path):
-    """
-    Write a REAPER Region/Marker Manager CSV file.
+    """Replace a REAPER Region/Marker Manager CSV with point-marker rows.
 
-    REAPER distinguishes point markers from regions by the first column. Marker
-    IDs start with M, while regions start with R. Locator exports are point
-    markers, so End and Length are intentionally blank.
+    ``M``-prefixed IDs identify markers; ``R`` would identify regions. IDs are newly
+    assigned from this export's order and are not Live locator identities or shifted
+    track numbers. Names are made single-line, start times use output seconds, and
+    End/Length remain blank even when a row has a computed section duration.
+    The parent must exist; expected file errors become ``LocatorToolError``.
     """
     ensure_parent_directory(reaper_path)
 
@@ -1652,6 +2106,8 @@ def write_reaper_markers(rows, reaper_path):
             writer = csv.writer(out, lineterminator="\n")
             writer.writerow(REAPER_MARKER_HEADERS)
 
+            # M-prefixed IDs describe point markers. These export-local IDs are
+            # independent of Live locator IDs and the optional track-number offset.
             for index, row in enumerate(rows, start=1):
                 writer.writerow(
                     (
@@ -1675,12 +2131,17 @@ def write_reaper_markers(rows, reaper_path):
 
 
 def write_webvtt_chapters(rows, webvtt_path):
-    """
-    Write locators as WebVTT chapter cues.
+    """Replace a WebVTT chapter file with timed cues derived from locator points.
 
-    WebVTT cues require an end time. Locator rows only provide point markers, so
-    every cue ends at the next locator. The final cue receives a small one
-    second duration because this script does not know the rendered media end.
+    Cue starts use normalized/offset seconds clamped at zero. A following locator
+    supplies the end only when its output time is strictly later than that clamped
+    start. Otherwise a one-second fallback is used, including for the final locator,
+    duplicates, and some negative-offset cases. Cues may consequently overlap; the
+    fallback is a syntactic duration, not a measured rendered-media ending.
+
+    Text is made single-line and the cue arrow token is neutralized. This format's
+    fallback does not fill unknown ``duration_seconds`` metadata in other exports.
+    The parent must exist; expected file errors become ``LocatorToolError``.
     """
     ensure_parent_directory(webvtt_path)
 
@@ -1691,6 +2152,9 @@ def write_webvtt_chapters(rows, webvtt_path):
             for index, row in enumerate(rows):
                 start_seconds = max(0.0, row.output_seconds)
 
+                # Compare against the clamped cue start, not merely against the raw
+                # current locator. A duplicate or negative-offset next point may not provide
+                # a usable end, in which case the fixed fallback below is intentional.
                 next_row_starts_later = (
                     index + 1 < len(rows)
                     and rows[index + 1].output_seconds > start_seconds
@@ -1727,15 +2191,22 @@ def write_webvtt_chapters(rows, webvtt_path):
 
 
 def write_cue_sheet(rows, cue_path, als_path, cue_audio=None):
-    """
-    Write a CUE sheet from locator rows.
+    """Replace a CUE sheet with audio-track indexes at locator output times.
 
-    The FILE line points at a rendered audio filename. If the caller does not
-    provide one, use the input ALS stem with a .wav suffix as a practical
-    placeholder that can be edited after rendering.
+    The FILE line uses ``cue_audio`` or an input-stem .wav placeholder; no referenced
+    audio is opened, validated, or rendered. The FILE type remains WAVE. Names are
+    quoted through ``cue_quoted_text``, and starts are rounded onto the 75-frame CUE
+    grid after negative display times clamp to zero.
+
+    Track numbers start at one for this format independently of row.track_number.
+    The caller must select a usable rendered-audio reference and any downstream
+    format limits; this writer emits one track for every supplied row. Expected file
+    errors become ``LocatorToolError``, and the parent must already exist.
     """
     ensure_parent_directory(cue_path)
 
+    # This is a filename reference only; the script has no rendered audio
+    # length or encoding information with which to validate the chosen file.
     cue_audio_name = cue_audio or (
         f"{Path(als_path).stem}{CUE_DEFAULT_AUDIO_SUFFIX}"
     )
@@ -1780,14 +2251,18 @@ def write_markdown_report(
     time_header=DEFAULT_TIME_HEADER,
     label_header=DEFAULT_LABEL_HEADER,
 ):
-    """
-    Write a human-readable Markdown locator report.
+    """Replace a locator report with a source summary and selected-field table.
 
-    Markdown is meant for release notes, documentation, review comments, and
-    quick sharing. Unlike raw TSV/CSV, it always includes table headings.
+    The source is shown by filename only; JSON records the absolute input path.
+    Headings are always emitted, regardless of the CLI's heading suppression for
+    TSV/CSV. Fields use the shared text serializer, then Markdown escaping preserves
+    pipes, backslashes, and multi-line labels as readable single table cells.
+    The parent must exist; expected file errors become ``LocatorToolError``.
     """
     ensure_parent_directory(markdown_path)
 
+    # Markdown tables always need their heading/separator rows. Keep this
+    # separate from the optional heading behavior of machine-readable tables.
     headings = [
         column_header(column, time_header, label_header)
         for column in columns
@@ -1843,17 +2318,29 @@ def write_midi_markers(
     include_timing_map=False,
     track_name=None,
 ):
-    """
-    Write locator names as Standard MIDI marker meta events.
+    """Replace a format-0 Standard MIDI file with one track of locator meta events.
 
-    MIDI files are beat/tick-based, so markers use each locator's absolute
-    Ableton beat position. Text timestamp offsets do not apply here. When the
-    optional timing map is enabled, tempo and time-signature meta events are
-    written at their absolute Ableton beat positions in the same single track.
+    Source absolute quarter-note beats become 480-tick positions. Text-export
+    normalization, display precision, and ``add_offset`` do not move these events;
+    negative source positions clamp to tick zero. Marker labels use UTF-8 and are
+    made single-line. An optional track name distinguishes DAW presets without
+    changing the file format or marker semantics.
+
+    When requested, normalized tempo and meter endpoints are written in the same
+    track before markers at equal ticks. Tempo ramps are not subdivided into many
+    small tempo events: a MIDI host interpreting endpoints as step changes need not
+    reproduce the continuous ramp timing used by text exports.
+
+    Events are sorted in absolute time before conversion to MIDI delta ticks. The
+    complete track is built in memory so its byte length can be included in the
+    chunk header. The parent must exist; expected file errors become
+    ``LocatorToolError``. Supplied events must satisfy the payload helpers' contracts.
     """
     ensure_parent_directory(midi_path)
 
     try:
+        # Build the track payload first because the MTrk header needs its final
+        # byte length. Context-managed file output occurs only after serialization.
         track_events = bytearray()
         if track_name is None:
             track_name = (
@@ -1869,6 +2356,9 @@ def write_midi_markers(
             )
         )
 
+        # Schedule absolute ticks first. Priorities 10/20/30 place tempo, meter,
+        # and then marker events at equal times, while stable sorting keeps ties in
+        # source order within a category.
         scheduled_events = []
 
         if include_timing_map:
@@ -1892,6 +2382,8 @@ def write_midi_markers(
                     )
                 )
 
+        # Use source beats even if callers supplied rows ordered for a text
+        # export. Normalized seconds and user offsets do not define MIDI positions.
         sorted_rows = sorted(rows, key=lambda item: item.absolute_beats)
 
         for index, row in enumerate(sorted_rows, start=1):
@@ -1908,6 +2400,8 @@ def write_midi_markers(
         scheduled_events.sort(key=lambda item: (item[0], item[1]))
         previous_tick = 0
 
+        # Convert the ordered absolute schedule to per-event delta ticks only
+        # now. Sorting events after delta conversion would corrupt their timing.
         for tick, _priority, meta_type, payload in scheduled_events:
             delta_ticks = max(0, tick - previous_tick)
             previous_tick = tick
@@ -1923,6 +2417,8 @@ def write_midi_markers(
             midi_meta_event(0, MIDI_END_OF_TRACK_META_TYPE)
         )
 
+        # SMF format 0 stores exactly one track. Header and track byte lengths
+        # are big-endian fields and must count encoded bytes, including meta events.
         header_chunk = b"".join(
             (
                 b"MThd",
@@ -1956,7 +2452,13 @@ def write_midi_markers(
 
 
 def build_json_payload(rows, columns, als_path, precision=0):
-    """Build the structured JSON export payload."""
+    """Construct selected JSON fields and export provenance without writing a file.
+
+    The payload records the absolute input path, script identity/version, selected
+    column order, and one object per supplied row. ``json_value`` controls native
+    numbers and nulls. The payload is newly allocated, so subsequent formatting
+    choices can serialize it compactly or prettily without changing row objects.
+    """
     return {
         "generated_by": SCRIPT_NAME,
         "version": SCRIPT_VERSION,
@@ -1980,7 +2482,14 @@ def write_json_export(
     precision=0,
     json_format="pretty",
 ):
-    """Write locator rows to JSON in compact or human-readable form."""
+    """Replace a UTF-8 JSON export using compact or indented presentation.
+
+    Both modes preserve Unicode labels directly and end with a newline; they contain
+    the same selected fields and values from ``build_json_payload``. Any format name
+    other than ``compact`` takes the pretty branch; CLI choices restrict callers to
+    the two supported spellings. The parent must exist, and expected file errors
+    become ``LocatorToolError`` after context-manager cleanup.
+    """
     ensure_parent_directory(json_path)
     payload = build_json_payload(
         rows,
@@ -1989,6 +2498,8 @@ def write_json_export(
         precision=precision,
     )
 
+    # Presentation is the only difference between these modes. Unicode
+    # labels remain readable in both; no fields or precision rules change.
     if json_format == "compact":
         dump_options = {
             "ensure_ascii": False,
@@ -2017,7 +2528,12 @@ def write_json_export(
 
 
 def normalize_column_name(raw_column_name):
-    """Normalize one user-supplied export column name or alias."""
+    """Resolve one CLI column spelling to a validated canonical field name.
+
+    Whitespace, case, and hyphen/underscore differences are normalized before alias
+    lookup. Unknown names raise ``LocatorToolError`` with the currently available
+    field list, so table and JSON writers can assume valid names after selection.
+    """
     normalized = raw_column_name.strip().lower().replace("-", "_")
     normalized = COLUMN_ALIASES.get(normalized, normalized)
 
@@ -2035,7 +2551,12 @@ def normalize_column_name(raw_column_name):
 
 
 def dedupe_columns(columns):
-    """Return columns in order, keeping only the first instance of each."""
+    """Return an immutable column sequence preserving each field's first occurrence.
+
+    The set accelerates membership checks while the list retains the user's chosen
+    order. A plain set return would reorder exported columns and break header/data
+    alignment expectations shared by all table-oriented writers.
+    """
     seen = set()
     deduped = []
 
@@ -2048,11 +2569,13 @@ def dedupe_columns(columns):
 
 
 def parse_column_list(raw_columns):
-    """
-    Parse a comma-separated column list from the command line.
+    """Resolve comma-separated export columns while preserving requested order.
 
-    The special values "default" and "all" expand to the built-in two-column
-    tracklist and the complete export field list, respectively.
+    ``None`` selects the two-column default. Tokens named ``default`` and ``all``
+    expand inline to their built-in sequences; normal tokens go through alias
+    validation. Empty comma-separated tokens are ignored, but a list containing no
+    actual selection raises ``LocatorToolError``. Duplicates are removed only after
+    expansion so the first occurrence determines each column's final position.
     """
     if raw_columns is None:
         return DEFAULT_TSV_COLUMNS
@@ -2062,6 +2585,8 @@ def parse_column_list(raw_columns):
     for raw_column in raw_columns.split(","):
         token = raw_column.strip()
 
+        # Ignore empty slots in a mixed list, but reject an entirely empty
+        # selection after expansion so exporters cannot silently emit empty rows.
         if not token:
             continue
 
@@ -2084,9 +2609,17 @@ def parse_column_list(raw_columns):
 
 
 def selected_columns_from_args(args):
-    """Resolve the final export-column set from exact and convenience options."""
+    """Resolve explicit column order, all-column override, and appended include flags.
+
+    ``--all-columns`` replaces the explicit list. Individual ``--include-*`` flags
+    then append fields in ``OPTIONAL_TSV_COLUMNS`` order, and the first occurrence
+    wins during deduplication. Library callers constructing a Namespace must supply
+    the include attribute for every optional column, just as ``parse_args`` does.
+    """
     columns = list(parse_column_list(args.columns))
 
+    # The all-column switch is an override, not an expansion at an arbitrary
+    # position inside --columns. Include flags still append afterward.
     if args.all_columns:
         columns = list(ALL_TSV_COLUMNS)
 
@@ -2100,7 +2633,17 @@ def selected_columns_from_args(args):
 
 
 def parse_args():
-    """Parse command-line arguments and validate simple numeric options."""
+    """Parse CLI options and reject contradictory or out-of-range combinations.
+
+    This function owns command-line defaults and convenience-flag attributes used
+    by ``run``. Timestamp precision must be nonnegative; export numbering can start
+    at zero via offset -1 but cannot start negative. CUE audio names and optional
+    MIDI timing maps require their corresponding output file options.
+
+    Invalid arguments exit with code 2 through ``LocatorArgumentParser.error``.
+    No set is opened here; column alias validation and path resolution happen in
+    ``run``, which direct callers must account for when supplying a Namespace.
+    """
     parser = LocatorArgumentParser(
         description="Extract Ableton locators to TSV with tempo-ramp-aware timing.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2129,6 +2672,9 @@ def parse_args():
         ),
     )
 
+    # The parser declares all Namespace attributes consumed by run, including
+    # convenience booleans for every optional metadata field. Shared field lists
+    # and their corresponding --include options must stay aligned.
     parser.add_argument(
         "als_path",
         help="Path to the Ableton .als file. Plain XML and gzip-compressed ALS files are supported.",
@@ -2378,6 +2924,8 @@ def parse_args():
         help="JSON formatting style. Default: pretty.",
     )
 
+    # Validate combinations after argparse has supplied every default.
+    # These checks precede all file I/O and use the CLI's usage-error exit path.
     args = parser.parse_args()
 
     if args.precision < 0:
@@ -2403,7 +2951,28 @@ def parse_args():
 
 
 def run(args):
-    """Run the extraction workflow and return the values needed for reporting."""
+    """Resolve paths, extract once, and write the requested locator exports in order.
+
+    ``args`` must provide the Namespace contract from ``parse_args``. The default
+    TSV is always written for a nonempty extraction, followed by requested CSV,
+    Mixcloud, Audition, WebVTT, CUE, Markdown, REAPER, generic MIDI, DAW MIDI presets,
+    and JSON outputs. Each format receives the same immutable row values.
+
+    No-locator input is a successful early return and creates no export files.
+    Writers replace files directly; this is not an all-or-nothing bundle. A later
+    failure propagates as ``LocatorToolError`` and leaves previously written files
+    in place. Output path collisions, including collisions with the input set, are not checked
+    here. Callers must choose destinations distinct from the input and from one
+    another when they intend to retain every source and output.
+
+    The returned dictionary contains status, terminal color, ordered report rows,
+    and an exit code. ``main`` prints it; library callers can inspect it without
+    capturing terminal output. Reported elapsed time starts after path/column setup
+    and includes parsing plus all requested writes.
+    """
+    # Resolve every requested path before opening the input. The mandatory
+    # TSV defaults to the current directory; optional outputs remain absent
+    # unless selected. CUE audio text is a reference, not an opened input.
     als_path = user_path(args.als_path)
     output_path = user_path(args.output) if args.output else default_output_path(als_path)
     mixcloud_path = user_path(args.mixcloud) if args.mixcloud else None
@@ -2425,6 +2994,8 @@ def run(args):
 
     started_at = time.perf_counter()
 
+    # This is the only ALS read in a normal locator export, regardless of
+    # how many output formats follow. MIDI timing maps reuse this result too.
     extraction = extract_locator_data(
         als_path,
         add_offset=args.add_offset,
@@ -2433,6 +3004,8 @@ def run(args):
     )
     locator_rows = extraction.rows
 
+    # An empty locator set is a valid result. Return before any writer so
+    # existing destination files are not replaced with empty exports.
     if not locator_rows:
         return {
             "status": "no locators",
@@ -2457,6 +3030,8 @@ def run(args):
     )
     include_heading_row = not args.no_heading_row
 
+    # Write the mandatory table first. Optional writers below run in this
+    # fixed order and each add a report entry only after they finish successfully.
     write_tsv(
         locator_rows,
         output_tsv=output_path,
@@ -2532,6 +3107,8 @@ def run(args):
         )
         rows.append(("output", display_path(midi_path)))
 
+    # DAW presets share the Standard MIDI implementation. Their only
+    # preset-specific value is the track name; each always includes the timing map.
     for daw_midi_path, track_name in daw_midi_outputs:
         write_midi_markers(
             locator_rows,
@@ -2565,11 +3142,20 @@ def run(args):
 
 
 def main():
-    """CLI entry point."""
+    """Run the command-line lifecycle and terminate with a conventional exit code.
+
+    Argument validation occurs first and may exit with code 2. Expected extraction
+    or output errors are reported to stderr and exit with code 1; successful and
+    no-locator results are printed to stdout and use the workflow's code 0. The
+    ``__main__`` guard below prevents this process-exit behavior on library imports.
+    """
     args = parse_args()
 
     try:
         result = run(args)
+    # Only expected tool errors become the compact user-facing failure.
+    # Usage errors have already exited from parse_args; unexpected exceptions
+    # remain visible rather than being disguised as ordinary input failures.
     except LocatorToolError as exc:
         print_report(
             "error",

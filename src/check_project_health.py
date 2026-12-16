@@ -7,6 +7,16 @@ The checker reuses the streaming project manifest and produces findings for
 archive, transfer, collaboration, and CI review. Findings concern operational
 health, not the creative quality of the session.
 
+The standalone path is main() -> run() -> parse_project_manifest() ->
+build_health_findings(), followed by optional report writers. audit_project.py
+calls the same finding and payload functions with its already parsed manifest,
+so new checks belong here rather than in a second audit-specific parser.
+
+A finding is one category of concern with an affected-item count and a bounded
+list of examples. Overall status describes what was found; --fail-on separately
+determines whether those findings make the process fail. Neither a healthy
+status nor an existing file proves that Live can open or render the whole Set.
+
 See ``docs/Project Health Checker.md`` for CLI and finding documentation.
 
 Author: Evan Musial <evan@evan.engineer>
@@ -37,8 +47,12 @@ from extract_project_manifest import (
 SCRIPT_NAME = "check_project_health.py"
 SCRIPT_VERSION = "2026.07.14"
 REPORT_TITLE = "Project Health Results"
+# This character-count threshold is a portability warning heuristic, not a
+# universal OS path limit. It examines the resolved path text, not byte length.
 LONG_PATH_WARNING_LENGTH = 240
 
+# These colors affect terminal presentation only. Severity strings/category keys
+# remain the durable interface used by JSON reports and audit_project.py.
 ANSI_RESET = "\033[0m"
 ANSI_BOLD = "\033[1m"
 FG_GREEN = "\033[38;5;114m"
@@ -51,7 +65,13 @@ FG_TITLE = "\033[38;5;153m"
 
 @dataclass
 class HealthFinding:
-    """One health finding with enough detail for terminal, Markdown, and JSON."""
+    """Represent one category of project-health evidence and example affected items.
+
+    severity is critical, warning, or info; category is the stable machine-facing
+    key used by JSON consumers and audit handoff flags. count measures affected
+    items or values, not finding objects. items is often capped at 50 examples at
+    construction time, even in JSON; it is not guaranteed to enumerate every use.
+    """
 
     severity: str
     category: str
@@ -61,10 +81,18 @@ class HealthFinding:
 
 
 class HealthArgumentParser(argparse.ArgumentParser):
-    """Argparse subclass that reports argument errors in the tool's style."""
+    """Report malformed command-line usage with the toolkit's error layout.
+
+    Usage exits with code 2 before any parsing or report writing. Runtime errors
+    and finding-based failures use code 1 but are handled through different paths.
+    """
 
     def error(self, message):
-        """Report a usage error in the standard CLI format and exit with 2."""
+        """Write the parser's explanation to stderr and raise SystemExit with code 2.
+
+        This override changes presentation, not argparse's validation or the point at
+        which it stops. main() does not convert usage errors into runtime errors.
+        """
         print_report(
             "error",
             [("problem", message)],
@@ -75,7 +103,11 @@ class HealthArgumentParser(argparse.ArgumentParser):
 
 
 def stream_supports_color(stream):
-    """Return True when ANSI/xterm-256 color should be emitted."""
+    """Return whether the requested stream can receive ANSI color codes.
+
+    Redirection, NO_COLOR, or TERM=dumb keep reports plain. Check the actual
+    stream rather than assuming stdout and stderr have the same destination.
+    """
     return (
         hasattr(stream, "isatty")
         and stream.isatty()
@@ -85,7 +117,11 @@ def stream_supports_color(stream):
 
 
 def colorize(text, color, *, stream=sys.stdout, bold=False):
-    """Wrap text in ANSI styling when the target stream supports it."""
+    """Return styled text only when the target stream supports it.
+
+    This formats a value without writing it. The final reset prevents a color
+    or bold choice from leaking into later fields in a report.
+    """
     if not stream_supports_color(stream):
         return text
 
@@ -94,14 +130,22 @@ def colorize(text, color, *, stream=sys.stdout, bold=False):
 
 
 def print_kv(label, value, *, stream=sys.stdout):
-    """Print one aligned key/value row."""
+    """Write one aligned label/value row to the caller's output stream.
+
+    Conversion to str happens only for display. The label width is a minimum;
+    long labels are preserved rather than truncated.
+    """
     label_text = colorize(f"{label:<10}", FG_MUTED, stream=stream)
     value_text = colorize(str(value), FG_VALUE, stream=stream)
     print(f"  {label_text} {value_text}", file=stream)
 
 
 def print_report(status, rows, *, stream=sys.stdout, status_color=FG_GREEN):
-    """Print a compact status report matching the rest of the tools."""
+    """Write the toolkit-style title, status, and caller-ordered detail rows.
+
+    Callers choose the status text, color, and exit policy. This function only
+    presents the result, allowing the same layout for success and errors.
+    """
     title = colorize(REPORT_TITLE, FG_TITLE, stream=stream, bold=True)
     print(title, file=stream)
     print_kv("status", colorize(status, status_color, stream=stream), stream=stream)
@@ -111,12 +155,20 @@ def print_report(status, rows, *, stream=sys.stdout, status_color=FG_GREEN):
 
 
 def format_elapsed(started_at):
-    """Return elapsed wall-clock time with stable CLI precision."""
+    """Format elapsed seconds from a perf_counter start reading to three decimals.
+
+    started_at must come from that same monotonic clock. The elapsed CLI row
+    is parsed by scripts/benchmark_validation.py, so its units/shape matter.
+    """
     return f"{time.perf_counter() - started_at:.3f}s"
 
 
 def ensure_parent_directory(path):
-    """Create a file output's parent directory when needed."""
+    """Create parent directories for an optional health report Path.
+
+    Existing directories are reused. Permission/OS failures become the shared
+    ProjectManifestError so both the standalone and audit CLIs can report them.
+    """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except PermissionError as exc:
@@ -132,7 +184,11 @@ def ensure_parent_directory(path):
 
 
 def path_is_inside(candidate, root):
-    """Return True when candidate is inside root, with Python 3.9 support."""
+    """Test containment of caller-normalized paths using Python 3.9-compatible logic.
+
+    candidate.relative_to(root) avoids false string-prefix matches and includes
+    root itself. This helper does not resolve paths or establish file existence.
+    """
     try:
         candidate.relative_to(root)
     except ValueError:
@@ -141,7 +197,12 @@ def path_is_inside(candidate, root):
 
 
 def sample_label(sample):
-    """Return the most useful display label for a sample reference."""
+    """Choose stored sample identity text for a useful human-readable finding item.
+
+    Prefer explicit path, then relative path, then recorded CRC or byte size. The
+    final fallback keeps pathless incomplete records visible in a report rather
+    than silently losing the affected item.
+    """
     return (
         sample.path
         or sample.relative_path
@@ -152,14 +213,23 @@ def sample_label(sample):
 
 
 def asset_label(asset):
-    """Return a concise label for a file-backed asset reference."""
+    """Build an asset label using stored identity plus available ownership context.
+
+    Distinct device names are preferred to track names, and sorted for stable
+    output. These labels explain findings; they are not keys for deduplication.
+    """
     label = asset.path or asset.relative_path or asset.original_crc or "(unnamed asset)"
     context = ", ".join(sorted(asset.devices)) or ", ".join(sorted(asset.tracks))
     return f"{label} [{context}]" if context else label
 
 
 def sample_candidate_path(sample, als_path):
-    """Return the best filesystem path candidate for a sample reference."""
+    """Choose the manifest's best sample path for containment and length checks.
+
+    A resolved_path can be a diagnostic missing-file candidate, not proof of an
+    existing file. Without one, prefer stored Path, then interpret RelativePath
+    against the ALS directory. Return None when no path information is available.
+    """
     if sample.resolved_path:
         return Path(sample.resolved_path).expanduser()
     if sample.path:
@@ -171,7 +241,12 @@ def sample_candidate_path(sample, als_path):
 
 
 def severity_counts(findings):
-    """Count findings by severity while preserving explicit zeroes."""
+    """Count finding objects by severity, retaining explicit zeroes for standard keys.
+
+    A missing-sample finding with 100 affected samples adds one critical finding,
+    not 100. Unknown severity strings are retained as additional keys, although
+    built-in checks use only critical, warning, and info.
+    """
     counts = {"critical": 0, "warning": 0, "info": 0}
 
     for finding in findings:
@@ -181,7 +256,12 @@ def severity_counts(findings):
 
 
 def health_status(findings):
-    """Return the overall health status from finding severities."""
+    """Choose critical, warning, or healthy from the strongest finding severity.
+
+    Info findings do not lower the displayed status. This is independent of the
+    --fail-on threshold, so a report can be critical while its requested exit
+    code is zero, or healthy while --fail-on=any fails on an info finding.
+    """
     counts = severity_counts(findings)
 
     if counts["critical"]:
@@ -192,7 +272,11 @@ def health_status(findings):
 
 
 def status_color(status):
-    """Return the report color for a health status."""
+    """Map displayed health status to red, yellow, or green presentation.
+
+    Color follows evidence severity rather than the process exit code. Unrecognized
+    status values use the same green fallback as healthy.
+    """
     if status == "critical":
         return FG_RED
     if status == "warning":
@@ -201,7 +285,13 @@ def status_color(status):
 
 
 def exit_code_for(findings, fail_on):
-    """Return script-friendly exit status for the requested failure threshold."""
+    """Return 0 or 1 according to the caller's finding threshold.
+
+    Supported CLI values are none, critical, warning, and any. none suppresses only
+    finding-based failures; input/write errors still fail elsewhere. warning also
+    includes critical findings. The final branch treats any other supplied value
+    like any, so internal callers should pass the same validated CLI choices.
+    """
     counts = severity_counts(findings)
 
     if fail_on == "none":
@@ -214,7 +304,11 @@ def exit_code_for(findings, fail_on):
 
 
 def finding_to_dict(finding):
-    """Convert one finding to JSON-friendly data."""
+    """Expose a finding using stable JSON field names and a shallow copy of items.
+
+    count remains the complete affected count even when items contains only its
+    bounded examples. Changing category names also affects audit handoff checks.
+    """
     return {
         "severity": finding.severity,
         "category": finding.category,
@@ -225,21 +319,30 @@ def finding_to_dict(finding):
 
 
 def build_health_findings(manifest, als_path):
-    """
-    Inspect a parsed manifest and return findings in display order.
+    """Inspect a parsed manifest and return prioritized findings without reparsing XML.
 
-    Finding order is part of the human-readable report: blocking availability
-    problems come first, portability and project-hygiene warnings follow, and
-    informational context comes last. New checks should be inserted according
-    to that priority instead of sorted alphabetically after collection.
+    als_path establishes the project root as its containing directory. Existence
+    and device-state fields come from Project Manifest; this checker additionally
+    normalizes sample paths for containment/length checks. It does not instantiate
+    devices, decode audio, or repair references.
+
+    The append order is the display priority: availability blockers first, then
+    portability/hygiene warnings, then context-only information. Most affected-item
+    examples are capped at 50 while count retains the complete total. Add new
+    checks only when the underlying manifest field has a deliberate interpretation.
     """
     findings = []
+    # Take the manifest's deterministic views so affected-item examples have
+    # stable ordering. These helpers include native devices as well as plug-ins.
     samples = sample_records(manifest)
     assets = asset_records(manifest)
     devices = plugin_records(manifest)
     summary = summary_payload(manifest)
     project_root = als_path.parent.resolve(strict=False)
 
+    # 1. Surface availability blockers. Missing media are assessed from earlier
+    # resolution, while placeholder flags are explicit state stored in the Set.
+    # Neither check attempts to load a plug-in or search the whole computer.
     missing_samples = [sample for sample in samples if not sample.exists]
     if missing_samples:
         findings.append(
@@ -267,6 +370,9 @@ def build_health_findings(manifest, als_path):
             )
         )
 
+    # 2. Evaluate portability independently from existence. A missing reference
+    # can also be external, and a valid external file still needs attention when
+    # transferring the project. Keep both findings rather than hiding one.
     outside_project_samples = []
     long_path_samples = []
 
@@ -275,6 +381,9 @@ def build_health_findings(manifest, als_path):
         label = sample_label(sample)
 
         if candidate is not None:
+            # Normalize even missing paths so containment and length are meaningful.
+            # Resolvable symlinks affect this host's result; the stored path is still
+            # retained in the sample record for source provenance.
             normalized = candidate.resolve(strict=False)
             if not path_is_inside(normalized, project_root):
                 outside_project_samples.append(label)
@@ -306,6 +415,9 @@ def build_health_findings(manifest, als_path):
             )
         )
 
+    # 3. Inspect preset-file references separately from audio availability. A
+    # missing preset file is a warning because device state may still be embedded
+    # in the Set; this check does not prove that the device state is unusable.
     preset_assets = [asset for asset in assets if asset.asset_type == "preset"]
     missing_presets = [asset for asset in preset_assets if not asset.exists]
     if missing_presets:
@@ -335,6 +447,9 @@ def build_health_findings(manifest, als_path):
             )
         )
 
+    # 4. Compare nonempty sample-rate strings recorded in SampleRef metadata.
+    # This does not open audio files or numerically normalize alternate spellings
+    # of the same rate; it reports distinct stored values as this parser sees them.
     sample_rates = sorted(
         {
             sample.default_sample_rate
@@ -353,6 +468,8 @@ def build_health_findings(manifest, als_path):
             )
         )
 
+    # 5. Report explicit disabled states as handoff context, not a judgment of
+    # creative intent. Unknown empty states are not treated as disabled.
     disabled_clips = [clip for clip in manifest.clips if clip.disabled == "true"]
     if disabled_clips:
         findings.append(
@@ -383,6 +500,9 @@ def build_health_findings(manifest, als_path):
             )
         )
 
+    # 6. Warn only about the parser's explicit Unknown manufacturer fallback for
+    # third-party devices. Native devices receive Ableton as their fallback and
+    # should not be included merely because their XML lacks a vendor field.
     unknown_plugins = [
         device
         for device in devices
@@ -411,6 +531,9 @@ def build_health_findings(manifest, als_path):
             )
         )
 
+    # 7. Add nonblocking context after warnings. Freeze media may be needed to
+    # reconstruct playback even though the presence of freeze clips is not itself
+    # an availability failure.
     if summary["freeze_clip_count"]:
         findings.append(
             HealthFinding(
@@ -422,6 +545,9 @@ def build_health_findings(manifest, als_path):
             )
         )
 
+    # An empty sample inventory is visible evidence, not necessarily an empty
+    # project: MIDI-only material can be valid. This info finding leaves displayed
+    # health healthy, but it still counts under the --fail-on=any policy.
     if not samples:
         findings.append(
             HealthFinding(
@@ -437,7 +563,12 @@ def build_health_findings(manifest, als_path):
 
 
 def health_payload(manifest, findings, als_path, fail_on):
-    """Return a JSON-friendly health report payload."""
+    """Build a JSON-ready health result with evidence status and requested exit policy.
+
+    The same data shape is consumed by audit_project.py. Metadata records the
+    chosen threshold and the Set's stored Ableton creator/schema fields; it does
+    not report the version installed on this machine. No files are written here.
+    """
     status = health_status(findings)
 
     return {
@@ -461,7 +592,11 @@ def health_payload(manifest, findings, als_path, fail_on):
 
 
 def markdown_table(headers, rows):
-    """Return a compact Markdown table."""
+    """Format fixed headers and arbitrary report values into a Markdown table.
+
+    safe_text collapses line breaks; escaping backslashes and pipes protects
+    cell boundaries. Headers are trusted schema text supplied by these tools.
+    """
     lines = [
         "| " + " | ".join(headers) + " |",
         "| " + " | ".join("---" for _header in headers) + " |",
@@ -481,7 +616,12 @@ def markdown_table(headers, rows):
 
 
 def write_markdown_report(manifest, findings, path, als_path, fail_on):
-    """Write a human-readable Project Health report."""
+    """Replace the optional health Markdown report, creating its parent directories.
+
+    All findings are listed in priority order, with the bounded examples already
+    held by each finding. This writer does not determine severity or exit policy;
+    health_payload supplies those values. OS failures raise ProjectManifestError.
+    """
     payload = health_payload(manifest, findings, als_path, fail_on)
     lines = [
         "# Project Health",
@@ -513,6 +653,8 @@ def write_markdown_report(manifest, findings, path, als_path, fail_on):
         "",
     ]
 
+    # Distinguish an empty finding list from findings whose affected count is
+    # zero. The latter still has a meaningful category and explanatory message.
     if not findings:
         lines.extend(["No project-health findings were detected.", ""])
     else:
@@ -548,8 +690,16 @@ def write_markdown_report(manifest, findings, path, als_path, fail_on):
 
 
 def write_json_report(manifest, findings, path, als_path, fail_on, json_format):
-    """Write a JSON Project Health report."""
+    """Replace the health JSON report, creating parent directories as needed.
+
+    Pretty/compact formatting changes whitespace only; Unicode is preserved in
+    either form. Writes go directly to the destination rather than a temporary
+    file, so a later error can leave a partial output for the caller to inspect.
+    Callers must choose an output Path distinct from input files.
+    """
     payload = health_payload(manifest, findings, als_path, fail_on)
+    # Both serialization styles carry identical evidence. Keep presentation
+    # whitespace out of policy so compact JSON remains suitable for automation.
     dump_options = (
         {"ensure_ascii": False, "separators": (",", ":")}
         if json_format == "compact"
@@ -575,7 +725,12 @@ def write_json_report(manifest, findings, path, als_path, fail_on, json_format):
 
 
 def parse_args():
-    """Parse and validate command-line arguments."""
+    """Parse an input Set, optional report Paths, and the finding failure threshold.
+
+    Default behavior writes only the terminal summary and fails on critical
+    findings. argparse validates fail-on and JSON-format choices; input existence
+    and output writability are handled after parsing when run() performs the work.
+    """
     parser = HealthArgumentParser(
         description="Check Ableton project health from an .als session file.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -619,18 +774,28 @@ def parse_args():
 
 
 def run(args):
-    """Run health checks and write requested output files."""
+    """Parse once, classify findings, and write the requested health report formats.
+
+    args is the validated argparse namespace. Markdown is written before JSON;
+    neither is required for terminal-only use. The result dictionary carries a
+    human status separately from the selected threshold's exit code. Earlier
+    reports are not rolled back if a later write fails.
+    """
     als_path = user_path(args.als_path)
     markdown_path = user_path(args.markdown) if args.markdown else None
     json_path = user_path(args.json) if args.json else None
     started_at = time.perf_counter()
 
+    # Extract once, then reuse the resulting records for findings, counts, and
+    # each writer. audit_project.run uses these same functions on its own manifest.
     manifest = parse_project_manifest(als_path)
     findings = build_health_findings(manifest, als_path)
     status = health_status(findings)
     counts = severity_counts(findings)
     outputs = []
 
+    # Optional output paths control only writing. Findings and exit policy
+    # remain the same for terminal-only, Markdown, JSON, or both reports.
     if markdown_path:
         write_markdown_report(manifest, findings, markdown_path, als_path, args.fail_on)
         outputs.append(markdown_path)
@@ -665,7 +830,12 @@ def run(args):
 
 
 def main():
-    """CLI entry point."""
+    """Run the health CLI and render expected runtime failures without a traceback.
+
+    Usage errors terminate with code 2 during parse_args. ProjectManifestError
+    becomes a stderr report and code 1. Finding-based code 1 is still a completed
+    report, so normal result output remains on stdout in that case.
+    """
     args = parse_args()
 
     try:

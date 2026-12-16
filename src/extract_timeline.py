@@ -12,6 +12,26 @@ See ``docs/Extract Timeline.md`` for CLI and timing-model documentation.
 
 Author: Evan Musial <evan@evan.engineer>
 License: Creative Commons Attribution-ShareAlike 4.0 International
+
+Reading order for a new maintainer:
+1. ``run`` translates command-line choices into an ``extract_timeline`` call.
+2. ``build_parse_options`` decides what the streaming parser must retain.
+3. ``parse_als_timeline_data`` reads XML and optionally inspects local audio.
+4. ``extract_timeline`` normalizes timing maps, builds event families, sorts
+   them, and returns events plus shared metadata to the writers.
+
+An ALS file is a Live Set saved as XML, usually inside a gzip stream. A beat
+in this module always means a quarter note; displayed beats in 6/8 or other
+signatures have a different size. Wall seconds use the absolute session
+origin, unlike the earliest-locator normalization in ``extract_locators.py``.
+The two tools implement related timing math independently, so their helper
+and CLI cross-checks must agree when either implementation changes.
+
+This module is synchronous: parsing, filesystem checks, audio-header reads,
+and exports run on the calling thread. Expat callbacks retain selected
+records and container state, not a complete XML tree. Output events are
+materialized in memory after parsing; a dense generated beat grid can still
+produce many rows even though XML parsing itself is streamed.
 """
 
 import argparse
@@ -35,6 +55,9 @@ SCRIPT_NAME = "extract_timeline.py"
 SCRIPT_VERSION = "2026.06.15"
 REPORT_TITLE = "Timeline Extraction Results"
 
+# Defaults supply usable maps when an ALS has no corresponding automation.
+# The pointee IDs identify observed serialized parameters, not public Live API
+# property names. A beat here is always a quarter note, regardless of meter.
 DEFAULT_BPM = 120.0
 DEFAULT_PRECISION = 6
 DEFAULT_TIME_SIGNATURE_VALUE = 201
@@ -110,6 +133,8 @@ KNOWN_SCALE_NAMES = {
     1: "Minor",
 }
 
+# Only source-derived event families appear here. Generated bars and beats
+# have a separate grid switch so selecting "all" does not create a dense grid.
 ALL_EVENT_TYPES = (
     "tempo",
     "tempo_ramp",
@@ -123,6 +148,9 @@ ALL_EVENT_TYPES = (
 
 DEFAULT_EVENT_TYPES = ALL_EVENT_TYPES
 
+# Priorities affect only rows sharing the same elapsed time and beat.
+# A signature/tempo context row precedes markers and clips at that position;
+# the final sequence field preserves otherwise equal rows without collapsing them.
 EVENT_SORT_ORDER = {
     "time_signature": 10,
     "tempo": 20,
@@ -136,6 +164,9 @@ EVENT_SORT_ORDER = {
     "song_end": 90,
 }
 
+# Canonical names are the external schema used by TSV/JSON and CLI aliases.
+# Keep order stable for the default all-column export; headers are display labels,
+# not alternate keys in the JSON events.
 ALL_COLUMNS = (
     "wall_time",
     "wall_seconds",
@@ -222,7 +253,14 @@ FG_VALUE = "\033[38;5;231m"
 
 
 class TimelineToolError(Exception):
-    """A user-facing problem that should be reported without a traceback."""
+    """
+    A user-facing problem that should be reported without a traceback.
+
+    ``problem`` is a human-readable summary; ``details`` is a sequence of
+    label/value pairs for ``print_report``. Runtime boundaries translate
+    known input/output failures into this type. ``main`` prints it to stderr
+    and exits with 1, rather than exposing an ordinary traceback to CLI users.
+    """
 
     def __init__(self, problem, details=None):
         """Store the summary and structured detail rows for CLI reporting."""
@@ -254,7 +292,14 @@ class TimelineArgumentParser(argparse.ArgumentParser):
 
 @dataclass(frozen=True)
 class TempoEvent:
-    """A tempo value that becomes active at an Ableton beat position."""
+    """
+    A tempo value that becomes active at an Ableton beat position.
+
+    ``beat`` is an absolute quarter-note position and may be negative in raw
+    Live automation. ``bpm`` must be positive before timing integration.
+    Normalization creates a definite beat-zero event and resolves duplicate
+    positions before converters consume these immutable records.
+    """
 
     beat: float
     bpm: float
@@ -262,7 +307,14 @@ class TempoEvent:
 
 @dataclass(frozen=True)
 class TimeSignatureEvent:
-    """A time signature that becomes active at an Ableton beat position."""
+    """
+    A time signature that becomes active at an Ableton beat position.
+
+    ``beat`` uses quarter notes, while ``numerator`` counts displayed beats
+    per bar and ``denominator`` defines their note value. Raw pre-zero events
+    are allowed; normalized maps begin at zero. The decoder uses the observed
+    packed ALS enum rather than a public, versioned file-format contract.
+    """
 
     beat: float
     numerator: int
@@ -271,7 +323,13 @@ class TimeSignatureEvent:
 
 @dataclass(frozen=True)
 class LocatorSource:
-    """Arrangement locator data exactly as it appears in the Live set."""
+    """
+    Arrangement locator data exactly as it appears in the Live set.
+
+    IDs remain text so missing or nonnumeric IDs survive parsing. No label
+    cleanup, offset, or earliest-locator normalization is applied here.
+    ``build_locator_events`` places this record directly on the session map.
+    """
 
     locator_id: str
     beat: float
@@ -280,7 +338,14 @@ class LocatorSource:
 
 @dataclass(frozen=True)
 class ScaleInfo:
-    """A root/scale pair from Live's ScaleInformation XML block."""
+    """
+    A root/scale pair from Live's ScaleInformation XML block.
+
+    ``root`` is a chromatic semitone index, ``name`` is Live's numeric scale
+    ID, and ``in_key`` records whether scale mode is enabled. ``None`` means
+    unavailable, distinct from an explicit ``False`` mode flag. ``scale_label``
+    provides a readable fallback for unknown IDs instead of guessing a scale.
+    """
 
     root: Optional[int] = None
     name: Optional[int] = None
@@ -289,7 +354,22 @@ class ScaleInfo:
 
 @dataclass
 class ClipSource:
-    """Arrangement clip timing and media metadata gathered during XML parsing."""
+    """
+    Arrangement clip timing and media metadata gathered during XML parsing.
+
+    The parser fills this mutable record while a clip container is open;
+    ``enrich_clip_media`` later copies it before adding filesystem facts.
+    ``start_beat`` and ``end_beat`` are quarter-note positions, not durations.
+    ``default_duration_samples`` describes source media and must not replace
+    an arrangement boundary. Missing boundaries remain ``None`` so event
+    builders can omit only the unavailable side of the clip.
+
+    ``path`` and ``relative_path`` preserve ALS references. The latter resolves
+    against the ALS file's parent when it is not absolute. ``sample_rate`` is
+    samples per second, ``bit_depth`` is bits per sample, and either can be
+    unknown. ``existing_audio_path`` is filled only after finding a local file;
+    it does not assert that Live can decode or play that file.
+    """
 
     clip_id: str
     clip_type: str
@@ -307,7 +387,15 @@ class ClipSource:
 
 @dataclass(frozen=True)
 class TimelineRawData:
-    """Raw arrangement information extracted from the Ableton XML stream."""
+    """
+    Raw arrangement information extracted from the Ableton XML stream.
+
+    This is the boundary between XML collection and event construction.
+    The containing dataclass and collections are immutable, but ClipSource
+    objects inside ``clips`` remain mutable; media enrichment therefore
+    returns copied clip records and a new aggregate. Creator/version strings
+    are copied from XML and are provenance, not compatibility certification.
+    """
 
     tempo_events: tuple[TempoEvent, ...]
     time_signature_events: tuple[TimeSignatureEvent, ...]
@@ -329,6 +417,13 @@ class TimelineParseOptions:
     gathered because they are cheap and central to the timing model. Clip and
     media regions are much larger, so callers can skip them when the selected
     export shape does not need that data.
+
+    Defaults retain all optional regions for callers of the raw parser.
+    The CLI obtains narrower options from ``build_parse_options``. The flags
+    are dependencies, not independently validated user settings: collecting
+    media requires an active clip, and inspecting files without media paths
+    cannot discover anything. Keep that dependency ordering when adding a
+    new column or event type that needs clip or file information.
     """
 
     collect_session_scale: bool = True
@@ -339,7 +434,16 @@ class TimelineParseOptions:
 
 @dataclass(frozen=True)
 class TimelineMetadata:
-    """Metadata shared by every exported timeline event."""
+    """
+    Metadata shared by every exported timeline event.
+
+    ``sample_rate`` is the one global rate selected for sample-index math,
+    while ``detected_sample_rates`` records all positive rates actually seen.
+    The source strings distinguish explicit overrides, agreement, ambiguity,
+    and absent evidence. End position and elapsed seconds describe the grid
+    and song-end boundary; ordinary source events are not trimmed to it.
+    Grid and selected event types describe this extraction's requested shape.
+    """
 
     sample_rate: Optional[int]
     sample_rate_source: str
@@ -356,7 +460,14 @@ class TimelineMetadata:
 
 
 class TimeSignatureContext(NamedTuple):
-    """Computed musical-position values for one Ableton beat."""
+    """
+    Computed musical-position values for one Ableton beat.
+
+    Positions are one-based for display: beat zero is ``1.1.1``. The
+    embedded signature event anchors the active section; the other fields
+    are derived views of the same beat. A compact tuple is reused by all
+    event builders to avoid constructing a per-row timing dictionary.
+    """
 
     event: TimeSignatureEvent
     bar_number: int
@@ -375,6 +486,18 @@ class TimelineEvent:
     The first group of fields is the shared timing spine. The second group is
     intentionally generic so many event types can live in the same TSV without
     adding sparse one-off columns for every possible Ableton concept.
+
+    ``beat`` and ``seconds`` retain full computation precision; writers
+    apply display rounding later. ``sample_index`` is optional and uses a
+    single global export rate, while per-event ``sample_rate`` describes
+    source media. Do not substitute one rate for the other.
+
+    Builders mutate generic payload fields before ``append_event`` assigns
+    ``sequence``. Sorting uses that insertion sequence only after time, beat,
+    and event-family priority, preserving otherwise indistinguishable rows.
+    ``details`` is optional work: it stays absent unless that column was
+    requested. A duration is present only for event types whose builders can
+    establish both boundaries.
     """
 
     event_type: str
@@ -470,7 +593,14 @@ def require_positive_bpm(bpm, context):
 
 
 def float_value(raw_value, default, context):
-    """Read a float-valued XML attribute string with a helpful error."""
+    """
+    Read a float-valued XML attribute string with a helpful error.
+
+    A missing attribute uses ``default``; malformed present text raises
+    TimelineToolError with the supplied context label. This helper converts
+    syntax only. It does not generally reject non-finite values, so callers
+    must not assume a comprehensive numeric-range validator ran here.
+    """
     if raw_value is None:
         return default
 
@@ -484,7 +614,14 @@ def float_value(raw_value, default, context):
 
 
 def int_value(raw_value, default, context):
-    """Read an integer-like XML attribute string with a helpful error."""
+    """
+    Read an integer-like XML attribute string with a helpful error.
+
+    Conversion deliberately accepts forms such as ``201.0`` by passing
+    through float first. Missing values use ``default`` and malformed values
+    produce a contextual TimelineToolError. This is a permissive reader,
+    not a test that the original textual number was integral.
+    """
     if raw_value is None:
         return default
 
@@ -498,7 +635,14 @@ def int_value(raw_value, default, context):
 
 
 def bool_value(raw_value, default=False):
-    """Read Ableton's lowercase true/false XML attributes."""
+    """
+    Read Ableton's lowercase true/false XML attributes.
+
+    Only the case-insensitive text ``true`` is treated as true. A missing
+    attribute uses the caller's default; other present text becomes false.
+    This behavior matters when distinguishing an absent scale-mode flag
+    from explicit disablement in ScaleInfo.
+    """
     if raw_value is None:
         return default
 
@@ -512,6 +656,12 @@ def decode_time_signature_value(encoded_value):
     Live stores the main time signature as a single enum value. The observed
     range is 0..494, which maps to 99 possible numerators across five supported
     denominators. For example, value 201 decodes to 4/4.
+
+    Each denominator occupies a block of 99 numerators. Integer division
+    chooses the denominator and the remainder plus one chooses the numerator.
+    The normal input contract is the observed nonnegative range above; the
+    explicit guard rejects denominator indexes beyond the supported table.
+    Do not treat this private serialization as a general notation parser.
     """
     denominator_index, numerator_index = divmod(encoded_value, 99)
 
@@ -525,7 +675,14 @@ def decode_time_signature_value(encoded_value):
 
 
 def format_decimal(value, precision=DEFAULT_PRECISION):
-    """Format a number compactly while preserving the requested precision."""
+    """
+    Format a number compactly while preserving the requested precision.
+
+    ``None`` becomes an empty table cell. Rounding and trailing-zero
+    removal affect presentation only; event calculations retain full values.
+    A rounded near-zero value is forced to positive zero to avoid ``-0``
+    leaking into human-readable exports.
+    """
     if value is None:
         return ""
 
@@ -535,11 +692,22 @@ def format_decimal(value, precision=DEFAULT_PRECISION):
         rounded = 0.0
 
     text = f"{rounded:.{precision}f}"
+    # Trimming is unconditional in the current implementation. At precision
+    # zero there is no decimal point, so integer trailing zeros are also removed
+    # (for example, 120 becomes "12"). Preserve awareness of that behavior when
+    # changing formatting or adding zero-precision expectations.
     return text.rstrip("0").rstrip(".")
 
 
 def format_wall_time(total_seconds, precision=DEFAULT_PRECISION):
-    """Format elapsed seconds as HH:MM:SS.ssssss with configurable precision."""
+    """
+    Format elapsed seconds as HH:MM:SS.ssssss with configurable precision.
+
+    Negative elapsed positions are clamped for the clock-shaped display,
+    while ``wall_seconds`` can still preserve signed session time. Precision
+    is a nonnegative decimal-place count validated by the CLI. Carry handling
+    keeps rounded seconds and minutes inside normal clock ranges.
+    """
     total_seconds = max(0.0, total_seconds)
     rounded_seconds = round(total_seconds, precision)
     hours = int(rounded_seconds // 3600)
@@ -591,6 +759,11 @@ def seconds_for_segment(b1, bpm1, b2, bpm2):
     Constant tempo can use the direct beats * seconds-per-beat formula. A linear
     ramp integrates 60 / bpm over the beat interval, which produces the
     logarithmic expression below.
+
+    Both BPM endpoints must be positive. If the beat interval is empty or
+    reversed, the result is zero. Tempo is assumed linear as a function of
+    beat between unequal endpoint values; this is not a claim that every
+    possible Live automation curve shape has been decoded from the ALS.
     """
     require_positive_bpm(bpm1, "starting bpm")
     require_positive_bpm(bpm2, "ending bpm")
@@ -612,6 +785,13 @@ def parse_als_timeline_data(als_path, parse_options=None):
     Ableton .als files are commonly gzip-compressed XML, but some may be plain
     XML. The magic bytes are more reliable than the file extension, so detection
     is based on the first two bytes rather than on the filename.
+
+    ``als_path`` is a Path supplied by the caller. ``parse_options=None``
+    means collect everything, unlike the CLI's target-aware fast path.
+    Audio inspection, when requested, runs after the input stream closes.
+    Known file, gzip, and XML failures become TimelineToolError with path or
+    parser-position context; missing source audio is handled separately as
+    unavailable metadata rather than a fatal ALS-read error.
     """
     if parse_options is None:
         parse_options = TimelineParseOptions()
@@ -676,10 +856,27 @@ def parse_als_xml_stream(xml_stream, chunk_size=1024 * 1024, parse_options=None)
     Large Live sets can decompress into hundreds of megabytes of XML. Expat
     lets the script watch for a small number of important paths and discard the
     rest as it flows past.
+
+    The caller owns the readable binary stream; this function consumes it
+    but does not close it. ``chunk_size`` controls input reads, not XML record
+    boundaries, because Expat preserves its state between chunks. A final
+    empty parse call marks end-of-input and catches incomplete XML.
+
+    The ``path`` stack includes the current element during both callbacks.
+    Append before reading attributes and pop only after closing-container
+    work; parent/depth checks depend on that ordering. There is one active
+    automation candidate, locator, and clip slot, so this reader assumes
+    those recognized containers are not recursively nested with themselves.
+    The target-ID checks do not additionally require MainTrack ancestry,
+    and clip collection accepts recognized clip tags wherever they occur.
+    If tighter arrangement scoping is needed, add and validate it deliberately.
     """
     if parse_options is None:
         parse_options = TimelineParseOptions()
 
+    # The path stack is structural context, not an ElementTree. Selected raw
+    # records survive the traversal, while attributes of unrelated nodes do not.
+    # State slots below describe open containers and must be reset on their close.
     path = []
     tempo_events = []
     time_signature_events = []
@@ -754,9 +951,17 @@ def parse_als_xml_stream(xml_stream, chunk_size=1024 * 1024, parse_options=None)
         Exact path checks keep session and clip scale values separate. Candidate
         automation, locator, and clip records remain buffered until their closing
         tag proves that the complete container has been seen.
+
+        Attribute names such as Name, Time, Path, and Root occur throughout
+        Live XML. The surrounding path, active container, and parse options
+        determine their meaning. Early returns ensure one recognized field
+        updates only its intended record; they still leave the path pushed for
+        the matching end callback.
         """
         nonlocal manual_time_signature_value
 
+        # Push every element, including uninteresting tags. A selected descendant
+        # may need the ancestry of a parent whose own attributes are ignored.
         path.append(name)
 
         if name not in TIMELINE_XML_INTERESTING_TAGS:
@@ -768,6 +973,9 @@ def parse_als_xml_stream(xml_stream, chunk_size=1024 * 1024, parse_options=None)
             ableton_attrs["minor_version"] = attrs.get("MinorVersion", "")
             return
 
+        # The target identifier may occur before or after the events in serialized
+        # XML. Buffer raw text until close so an unrelated parameter with nonnumeric
+        # content is never mistaken for tempo or time-signature data.
         if name == "AutomationEnvelope":
             # The descendant PointeeId identifies the envelope. Buffer both event
             # shapes until end_element can classify the completed candidate.
@@ -794,6 +1002,9 @@ def parse_als_xml_stream(xml_stream, chunk_size=1024 * 1024, parse_options=None)
                 )
                 return
 
+        # This exact ancestry check applies to the manual signature fallback.
+        # It prevents another device's generic Manual child from setting the session
+        # meter. Automation envelopes use the target-ID rule above instead.
         if name == "Manual" and at_main_time_signature_manual():
             manual_time_signature_value = int_value(
                 attrs.get("Value"),
@@ -834,6 +1045,8 @@ def parse_als_xml_stream(xml_stream, chunk_size=1024 * 1024, parse_options=None)
             session_scale_values["in_key"] = bool_value(attrs.get("Value"))
             return
 
+        # A fresh slot prevents a missing Name or Time in this locator from
+        # inheriting the previous one. Defaults are supplied when the locator closes.
         if name == "Locator":
             state["inside_locator"] = True
             state["locator_id"] = attrs.get("Id", "")
@@ -853,6 +1066,9 @@ def parse_als_xml_stream(xml_stream, chunk_size=1024 * 1024, parse_options=None)
             )
             return
 
+        # Only allocate clip records when some requested output depends on them.
+        # Time on the opening element is an initial boundary; a direct CurrentStart
+        # child below may replace it with the serialized current-start value.
         if parse_options.collect_clips and name in ("AudioClip", "MidiClip"):
             clip_type = "audio" if name == "AudioClip" else "midi"
             state["current_clip"] = ClipSource(
@@ -915,6 +1131,9 @@ def parse_als_xml_stream(xml_stream, chunk_size=1024 * 1024, parse_options=None)
                 )
                 return
 
+            # Timing and clip-scale fields remain available even when source-media
+            # inspection is unnecessary. Return before collecting file paths and sample
+            # facts for lightweight exports.
             if not parse_options.collect_clip_media:
                 return
 
@@ -958,7 +1177,17 @@ def parse_als_xml_stream(xml_stream, chunk_size=1024 * 1024, parse_options=None)
                 return
 
     def end_element(name):
-        """Commit complete records and clear depth-scoped state on container exit."""
+        """
+        Commit complete records and clear depth-scoped state on container exit.
+
+        Closing an automation envelope is the first point where its target ID
+        and all buffered events are known. Only recognized tempo/signature IDs
+        are decoded numerically; malformed unrelated automation is discarded.
+        Container state is reset after commitment so sibling records cannot
+        inherit a prior locator name, sample path, or clip boundary.
+        """
+        # Every start callback pushed a path entry, even when it returned early.
+        # Uninteresting closes still pop exactly one entry to keep later checks aligned.
         if name not in TIMELINE_XML_INTERESTING_END_TAGS:
             path.pop()
             return
@@ -1005,6 +1234,9 @@ def parse_als_xml_stream(xml_stream, chunk_size=1024 * 1024, parse_options=None)
             state["locator_name"] = None
             state["locator_beat"] = None
 
+        # Commit the whole clip once, then discard all media nesting flags.
+        # A later clip may omit FileRef or SampleRef entirely, so carrying those
+        # flags forward would assign unrelated paths to the wrong clip.
         elif name in ("AudioClip", "MidiClip"):
             if state["current_clip"] is not None:
                 clips.append(state["current_clip"])
@@ -1015,6 +1247,9 @@ def parse_als_xml_stream(xml_stream, chunk_size=1024 * 1024, parse_options=None)
             state["inside_sample_file_ref"] = False
             state["sample_file_ref_depth"] = 0
 
+        # Depth is checked before popping the closing element. This closes only
+        # the FileRef/SampleRef that opened the tracked scope, rather than ending it
+        # when an unrelated nested element happens to share a generic tag.
         if state["inside_sample_file_ref"] and len(path) == state["sample_file_ref_depth"]:
             state["inside_sample_file_ref"] = False
             state["sample_file_ref_depth"] = 0
@@ -1032,6 +1267,8 @@ def parse_als_xml_stream(xml_stream, chunk_size=1024 * 1024, parse_options=None)
     for chunk in iter(lambda: xml_stream.read(chunk_size), b""):
         parser.Parse(chunk, False)
 
+    # Signal real end-of-input. Without this final call an incomplete last
+    # container could appear to have parsed successfully after the final chunk.
     parser.Parse(b"", True)
 
     return TimelineRawData(
@@ -1052,7 +1289,14 @@ def parse_als_xml_stream(xml_stream, chunk_size=1024 * 1024, parse_options=None)
 
 
 def candidate_audio_paths(clip, als_path):
-    """Return possible filesystem paths for a clip's referenced audio file."""
+    """
+    Return possible filesystem paths for a clip's referenced audio file.
+
+    Preserve candidate priority: stored Path first, then RelativePath
+    resolved relative to the ALS directory when needed. Duplicate spellings
+    are removed without canonicalizing symlinks or probing the filesystem.
+    An unavailable first candidate does not prevent trying the second.
+    """
     candidates = []
 
     if clip.path:
@@ -1087,6 +1331,12 @@ def enrich_clip_media(raw_data, als_path):
     enough for global sample-index calculations when every referenced sample
     agrees. Bit depth is not reliably stored in the ALS, so the script attempts
     to read it from the source audio file when that file is reachable.
+
+    Return a new TimelineRawData without mutating the input clips. For
+    each clip, the first existing regular-file candidate wins even if its
+    header is unsupported or yields no metadata; later paths are not then
+    tried. Header values override ALS defaults only when actually present.
+    No sample data is decoded and no Live audio device is opened.
     """
     enriched_clips = []
 
@@ -1105,6 +1355,9 @@ def enrich_clip_media(raw_data, als_path):
             relative_path=clip.relative_path,
         )
 
+        # The input aggregate may be shared by callers, so enrich a copy of each
+        # clip. Candidate priority is important: the first existing regular file wins,
+        # including when its header yields no recognized fields.
         for candidate in candidate_audio_paths(clip, als_path):
             if not candidate.exists() or not candidate.is_file():
                 continue
@@ -1136,7 +1389,15 @@ def enrich_clip_media(raw_data, als_path):
 
 
 def read_audio_file_metadata(path):
-    """Dispatch to a small set of standard audio-header readers."""
+    """
+    Dispatch to a small set of standard audio-header readers.
+
+    The opened file is closed on every return. Signature bytes, rather
+    than suffixes, select RIFF/WAVE, AIFF/AIFC, or FLAC readers. Unsupported,
+    missing, and ordinary I/O-failing files yield an empty dictionary so
+    optional media metadata cannot make a normal extraction depend on the
+    original sample library being mounted.
+    """
     try:
         with path.open("rb") as audio_file:
             first_four = audio_file.read(4)
@@ -1150,6 +1411,9 @@ def read_audio_file_metadata(path):
 
             if first_four == b"fLaC":
                 return read_flac_metadata(audio_file)
+    # Optional source media can be missing, inaccessible, or unsupported on
+    # this host. Keep existing ALS facts and return no additional evidence rather
+    # than turning a metadata lookup into a fatal project-read failure.
     except OSError:
         return {}
 
@@ -1157,7 +1421,15 @@ def read_audio_file_metadata(path):
 
 
 def read_wav_metadata(audio_file):
-    """Read sample rate and bit depth from a RIFF/WAVE fmt chunk."""
+    """
+    Read sample rate and bit depth from a RIFF/WAVE fmt chunk.
+
+    Read from a binary stream positioned at byte zero. Chunk sizes and
+    fmt fields are little-endian; unrelated chunks are read and skipped,
+    including an extra pad byte after odd-sized chunks. The function does
+    not own or close the stream. It returns only the two needed header
+    facts and makes no general claim that the audio payload is valid.
+    """
     header = audio_file.read(12)
 
     if len(header) != 12 or header[8:12] != b"WAVE":
@@ -1169,6 +1441,8 @@ def read_wav_metadata(audio_file):
         if len(chunk_header) < 8:
             return {}
 
+        # RIFF chunks carry little-endian sizes. Payload reads include only the
+        # stored length; the separate alignment byte is outside that length.
         chunk_id, chunk_size = struct.unpack("<4sI", chunk_header)
         chunk_data = audio_file.read(chunk_size)
 
@@ -1191,7 +1465,15 @@ def read_wav_metadata(audio_file):
 
 
 def extended_80_to_float(raw):
-    """Convert AIFF's 80-bit extended sample-rate number to a Python float."""
+    """
+    Convert AIFF's 80-bit extended sample-rate number to a Python float.
+
+    The ten bytes contain a sign bit, biased exponent, and explicit
+    64-bit mantissa. The exponent bias and mantissa width account for the
+    subtraction of 16383 and 63 below. A short field yields None; an all-zero
+    field yields zero. This small decoder covers ordinary stored sample
+    rates rather than implementing all extended-float special values.
+    """
     if len(raw) != 10:
         return None
 
@@ -1202,11 +1484,20 @@ def extended_80_to_float(raw):
     if exponent == 0 and mantissa == 0:
         return 0.0
 
+    # AIFF's mantissa has an explicit leading bit. Scaling by its bit width
+    # and the exponent bias reconstructs the stored rate without a codec dependency.
     return sign * mantissa * (2 ** (exponent - 16383 - 63))
 
 
 def read_aiff_metadata(audio_file):
-    """Read sample rate and bit depth from an AIFF/AIFC COMM chunk."""
+    """
+    Read sample rate and bit depth from an AIFF/AIFC COMM chunk.
+
+    Read big-endian FORM chunks until COMM supplies channel/frame fields,
+    bit depth, and the ten-byte sample-rate number. Like the WAV reader,
+    this recognizes metadata structure and alignment, not playable media
+    or an AIFC codec implementation. The caller retains stream ownership.
+    """
     header = audio_file.read(12)
 
     if len(header) != 12 or header[8:12] not in (b"AIFF", b"AIFC"):
@@ -1234,7 +1525,15 @@ def read_aiff_metadata(audio_file):
 
 
 def read_flac_metadata(audio_file):
-    """Read sample rate and bit depth from a FLAC STREAMINFO block."""
+    """
+    Read sample rate and bit depth from a FLAC STREAMINFO block.
+
+    A metadata-block header packs its last-block flag into the high bit;
+    the remaining seven bits identify the block type. STREAMINFO packs
+    sample rate and bits-per-sample into a shared integer, so masking and
+    shifting must keep their defined bit widths. Stop at the marked final
+    block if no usable STREAMINFO was found. The caller owns the stream.
+    """
     if audio_file.read(4) != b"fLaC":
         return {}
 
@@ -1244,6 +1543,8 @@ def read_flac_metadata(audio_file):
         if len(header) < 4:
             return {}
 
+        # The top bit is control information, not part of the block type. The
+        # three-byte length counts payload bytes only and does not include this header.
         block_type = header[0] & 0x7F
         is_last = bool(header[0] & 0x80)
         block_size = int.from_bytes(header[1:4], "big")
@@ -1251,6 +1552,9 @@ def read_flac_metadata(audio_file):
 
         if block_type == 0 and len(block_data) >= 18:
             packed = int.from_bytes(block_data[10:18], "big")
+            # STREAMINFO uses 20 bits for rate and stores bits-per-sample minus one
+            # in a five-bit field. The +1 reverses that encoding rather than correcting
+            # an arbitrary zero or guessed default.
             sample_rate = (packed >> 44) & 0xFFFFF
             bit_depth = ((packed >> 36) & 0x1F) + 1
             return {
@@ -1263,11 +1567,22 @@ def read_flac_metadata(audio_file):
 
 
 def normalized_tempo_events(tempo_events):
-    """Return sorted tempo events with a definite active tempo at beat zero."""
+    """
+    Return sorted tempo events with a definite active tempo at beat zero.
+
+    Sort raw events, carry the last event at or before zero into an
+    anchor at zero, and keep later events in order. Stable sorting plus
+    replacement means the last source event wins at a duplicate beat.
+    The returned tuple is nonempty even for a set without tempo automation;
+    converters rely on that invariant and on unique sorted beat positions.
+    """
     if not tempo_events:
         return (TempoEvent(0.0, DEFAULT_BPM),)
 
     sorted_events = sorted(tempo_events, key=lambda item: item.beat)
+    # Live can serialize initialization far before the arrangement origin.
+    # Collapse all such history into one active zero anchor; preserve positive
+    # positions for interpolation and let the last event win at duplicate beats.
     active_at_zero = TempoEvent(0.0, DEFAULT_BPM)
     future_events = []
 
@@ -1289,7 +1604,14 @@ def normalized_tempo_events(tempo_events):
 
 
 def normalized_time_signature_events(time_signature_events, manual_value):
-    """Return sorted time signature events with a definite event at beat zero."""
+    """
+    Return sorted time signature events with a definite event at beat zero.
+
+    The manual enum supplies the initial fallback, then any pre-zero
+    or zero automation overrides it. Stable duplicate resolution follows
+    the tempo map's last-source-event rule. Every returned map has a
+    beat-zero signature, including a set with no signature automation.
+    """
     if manual_value is None:
         manual_value = DEFAULT_TIME_SIGNATURE_VALUE
 
@@ -1326,8 +1648,18 @@ def build_beat_to_seconds_converter(tempo_events):
     The converter integrates over every tempo segment once, caches the elapsed
     seconds at each tempo event, then uses those cached anchors to convert
     arbitrary timeline beats efficiently.
+
+    Supply a nonempty normalized tempo map with ascending, unique beats.
+    The returned closure captures lookup arrays and the map for repeated
+    calls. Pre-roll uses the initial tempo backwards from zero; positions
+    beyond the final point continue at the final BPM. Exact anchors reuse
+    cached accumulated seconds to avoid reintegrating or accumulating
+    floating-point error at each event lookup.
     """
     beat_positions = [event.beat for event in tempo_events]
+    # Integrate the map once. Event builders may make thousands of lookups
+    # for generated grids, so they reuse accumulated anchors and binary searches
+    # instead of walking every preceding tempo segment for each row.
     seconds_at_beat = [0.0]
     total_seconds = 0.0
 
@@ -1343,13 +1675,26 @@ def build_beat_to_seconds_converter(tempo_events):
         seconds_at_beat.append(total_seconds)
 
     def beat_to_seconds(beat):
-        """Convert one beat using cached anchors and linear-tempo integration."""
+        """
+        Convert one beat using cached anchors and linear-tempo integration.
+
+        Interior positions use only the partial segment after their preceding
+        anchor. The logarithm integrates reciprocal BPM, so averaging endpoint
+        tempos would give different elapsed time during a ramp. No display
+        rounding happens inside this lookup.
+        """
         first = tempo_events[0]
 
+        # Negative pre-roll remains signed in numeric seconds, using the initial
+        # tempo rather than extrapolating the first ramp backwards. Clock formatting
+        # and sample-index clamping are separate presentation choices.
         if beat <= first.beat:
             require_positive_bpm(first.bpm, "first tempo event bpm")
             return (beat - first.beat) * (60.0 / first.bpm)
 
+        # Left-biased search exposes exact anchors for a direct cached result.
+        # For a point between anchors, the previous index identifies the segment
+        # whose partial duration still needs integration.
         next_event_index = bisect.bisect_left(beat_positions, beat)
 
         if (
@@ -1384,7 +1729,14 @@ def build_beat_to_seconds_converter(tempo_events):
 
 
 def build_tempo_at_beat_lookup(tempo_events):
-    """Create a lookup that returns active/interpolated tempo at a beat."""
+    """
+    Create a lookup that returns active/interpolated tempo at a beat.
+
+    The map should already be normalized. Binary search chooses the
+    surrounding points and computes linear interpolation between them;
+    positions outside the map retain its endpoint BPM. Its interpolation
+    model must remain aligned with build_beat_to_seconds_converter.
+    """
     beat_positions = [event.beat for event in tempo_events]
 
     def tempo_at_beat(beat):
@@ -1429,8 +1781,17 @@ def build_time_signature_context(time_signature_events):
     Ableton beat zero displays as bar 1, beat 1, sixteenth 1. Time-signature
     events start new sections; each section tracks the bar number that was
     current when the section began.
+
+    Supply a nonempty normalized map. Sections carry whole bars completed
+    under the preceding signature; a partial bar does not add an extra bar
+    at the change. Small epsilon terms reduce floating-point boundary
+    misclassification. Negative offsets clamp to the first displayed
+    position instead of creating zero or negative bar labels.
     """
     event_beats = [event.beat for event in time_signature_events]
+    # Bar numbers are carried across meter sections, while beat size changes
+    # with each denominator. Partial bars are intentionally not rounded upward
+    # when establishing the next section's displayed starting bar.
     section_start_bars = [1]
 
     for index in range(1, len(time_signature_events)):
@@ -1447,7 +1808,14 @@ def build_time_signature_context(time_signature_events):
         return max(0, bisect.bisect_right(event_beats, beat) - 1)
 
     def position_parts_at_beat(beat):
-        """Return signature index, bar, displayed beat, and sixteenth position."""
+        """
+        Return signature index, bar, displayed beat, and sixteenth position.
+
+        The denominator defines a displayed beat's quarter-note size. After
+        whole bars and displayed beats are removed, the remainder is measured
+        in quarter-note sixteenths (0.25). All display components add one
+        because the internal offsets begin at zero.
+        """
         event_index = event_index_at_beat(beat)
         event = time_signature_events[event_index]
         section_offset = max(0.0, beat - event.beat)
@@ -1470,6 +1838,9 @@ def build_time_signature_context(time_signature_events):
         """Format musical position parts using Ableton's bar.beat.sixteenth form."""
         return f"{bar_number}.{displayed_beat}.{sixteenth}"
 
+    # Each section-start label is constant across many events in that
+    # section. Compute it once rather than rebuilding the same formatted text
+    # for every row in a bar/beat grid.
     section_start_positions = []
 
     for event in time_signature_events:
@@ -1507,6 +1878,11 @@ def detected_end_beat(raw_data, tempo_events, time_signature_events):
     Clip ends usually provide the most complete arrangement length. Locators and
     automation events are included so sparse or clip-free sets still produce a
     timeline that reaches their last meaningful marker.
+
+    This is an evidence maximum, not a render-tail prediction. There is
+    no silence analysis, reverb-tail estimate, or Live transport-loop query.
+    The caller may override the result. That override limits grid generation
+    and the song-end marker, not every source-event family.
     """
     candidates = [0.0]
     candidates.extend(event.beat for event in tempo_events)
@@ -1529,6 +1905,12 @@ def choose_sample_rate(raw_data, user_sample_rate=None):
     A single detected sample rate is safe to use globally. Mixed sample rates
     require a user override because one canonical sample grid cannot represent
     multiple source-media rates without an explicit project/export target.
+
+    Return ``(chosen_rate, source_label, detected_rates)``. Positive rates
+    are deduplicated and sorted for reporting. A user override wins without
+    hiding detected disagreement. Without an override, zero or multiple
+    rates leave the global choice unknown; event sample indexes remain None.
+    CLI validation is responsible for checking an override is positive.
     """
     detected_rates = sorted(
         {
@@ -1538,6 +1920,9 @@ def choose_sample_rate(raw_data, user_sample_rate=None):
         }
     )
 
+    # An override selects the target sample grid without erasing evidence
+    # that the original source media used different rates. Callers can therefore
+    # review the choice in metadata alongside the detected values.
     if user_sample_rate is not None:
         return user_sample_rate, "user", tuple(detected_rates)
 
@@ -1575,7 +1960,14 @@ def bit_depth_source(bit_depth_values):
 
 
 def sample_index_at_seconds(seconds, sample_rate):
-    """Return the nearest integer sample index for a wall-clock position."""
+    """
+    Return the nearest integer sample index for a wall-clock position.
+
+    Round on the selected export grid using Python's round behavior.
+    Unknown global rate yields None; negative session positions clamp to
+    sample zero. Source clips can still carry their own media rates even
+    when the common grid is unavailable.
+    """
     if sample_rate is None:
         return None
 
@@ -1591,7 +1983,14 @@ def build_base_event(
     sample_rate,
     sequence=0,
 ):
-    """Create a TimelineEvent with all shared timing/context fields filled."""
+    """
+    Create a TimelineEvent with all shared timing/context fields filled.
+
+    The three lookup functions must come from the same normalized timing
+    maps. This computes a consistent timing spine once for a quarter-note
+    position, before family-specific builders add names, IDs, media facts,
+    or durations. ``append_event`` normally assigns the final sequence.
+    """
     seconds = beat_to_seconds(beat)
     timing_context = time_signature_context_at_beat(beat)
 
@@ -1633,13 +2032,28 @@ def build_event_with_shared_timing(event_type, template_event):
 
 
 def append_event(events, event):
-    """Append an event while assigning a stable sequence number."""
+    """
+    Append an event while assigning a stable sequence number.
+
+    Insertion order becomes a final sort tie-breaker. Assigning sequence
+    here, instead of in each builder, keeps order deterministic even when
+    several event families produce rows at the same musical position.
+    """
+    # Sequence is assigned before appending, so it is unique within this
+    # construction pass and stable across later sorting. It is not an ALS ID.
     event.sequence = len(events)
     events.append(event)
 
 
 def build_tempo_events(events, tempo_events, context):
-    """Add tempo-point and tempo-ramp interval events to the timeline."""
+    """
+    Add tempo-point and tempo-ramp interval events to the timeline.
+
+    Mutate the shared events list. Tempo points and ramp intervals are
+    independently selectable. Equal-BPM neighbors do not generate a ramp;
+    a ramp row sits at the start point and carries an elapsed duration to
+    the following point. Details are allocated only when requested.
+    """
     selected_event_types = context["event_types"]
     include_details = context["include_details"]
 
@@ -1653,6 +2067,8 @@ def build_tempo_events(events, tempo_events, context):
                 event.details = {"bpm": tempo_event.bpm}
             append_event(events, event)
 
+    # Selecting point events does not require allocating interval rows or
+    # duration details. Return here when the caller only wants the tempo map.
     if "tempo_ramp" not in selected_event_types:
         return
 
@@ -1660,6 +2076,8 @@ def build_tempo_events(events, tempo_events, context):
         start = tempo_events[index - 1]
         end = tempo_events[index]
 
+        # A flat segment has elapsed time but is not a tempo-ramp event.
+        # The tiny tolerance also avoids meaningless ramp rows from floating-point noise.
         if abs(start.bpm - end.bpm) < 1e-9:
             continue
 
@@ -1685,7 +2103,14 @@ def build_tempo_events(events, tempo_events, context):
 
 
 def build_time_signature_events(events, time_signature_events, context):
-    """Add time-signature change events to the timeline."""
+    """
+    Add time-signature change events to the timeline.
+
+    These rows expose the normalized map, including its initial fallback
+    event. They use the common timing lookups rather than treating changes
+    in denominator as tempo changes; musical notation and wall time are
+    separate computations.
+    """
     if "time_signature" not in context["event_types"]:
         return
 
@@ -1709,7 +2134,14 @@ def build_time_signature_events(events, time_signature_events, context):
 
 
 def build_key_events(events, raw_data, context):
-    """Add session and clip key/scale events when ScaleInformation is present."""
+    """
+    Add session and clip key/scale events when ScaleInformation is present.
+
+    Session scale information, when present, appears at beat zero.
+    Clip key rows require a known start position and a nonempty scale
+    label. Metadata can describe scale mode being off; this exporter
+    reports that state and does not infer harmony from audio or MIDI notes.
+    """
     if "key" not in context["event_types"]:
         return
 
@@ -1730,6 +2162,8 @@ def build_key_events(events, raw_data, context):
             }
         append_event(events, event)
 
+    # A clip's scale describes a property at its own start, not a global key
+    # change. Skip missing boundaries rather than inventing a position for the key.
     for clip in raw_data.clips:
         if clip.start_beat is None:
             continue
@@ -1758,7 +2192,13 @@ def build_key_events(events, raw_data, context):
 
 
 def build_locator_events(events, locators, context):
-    """Add arrangement locator events without modifying locator labels."""
+    """
+    Add arrangement locator events without modifying locator labels.
+
+    Rows preserve ALS labels and IDs at absolute session positions.
+    This differs from the locator tracklist tool's normalization and user
+    offsets; use absolute_seconds when cross-checking the two tools.
+    """
     if "locator" not in context["event_types"]:
         return
 
@@ -1776,7 +2216,15 @@ def build_locator_events(events, locators, context):
 
 
 def build_clip_events(events, clips, context):
-    """Add clip start and end boundary events."""
+    """
+    Add clip start and end boundary events.
+
+    Start and end rows are independent: a clip with only one known
+    boundary may still contribute that row. An end row gains a duration
+    only when start time is known. Duration comes from integrated session
+    beats, not the source sample's frame count, and clamps reversed bounds
+    to zero rather than reporting a negative duration.
+    """
     wants_start = "clip_start" in context["event_types"]
     wants_end = "clip_end" in context["event_types"]
 
@@ -1804,7 +2252,14 @@ def build_clip_events(events, clips, context):
 
 
 def populate_clip_event(event, clip, include_details):
-    """Fill clip-specific fields shared by clip_start and clip_end rows."""
+    """
+    Fill clip-specific fields shared by clip_start and clip_end rows.
+
+    Mutate the supplied TimelineEvent in place. Both boundary builders
+    use identical payload rules, including stored-path preference over
+    RelativePath. A fresh details dictionary is created only when enabled,
+    so an end row can later add its duration without affecting a start row.
+    """
     event.name = clip.name
     event.value = clip.clip_type
     event.event_id = clip.clip_id
@@ -1825,12 +2280,24 @@ def populate_clip_event(event, clip, include_details):
 
 
 def build_grid_events(events, time_signature_events, context, end_beat):
-    """Add optional bar and beat grid events through the end of the song."""
+    """
+    Add optional bar and beat grid events through the end of the song.
+
+    Generate rows separately within each time-signature section using its
+    numerator and denominator. ``end_beat`` is a quarter-note boundary;
+    sections after it are skipped. Boundaries are inclusive with a small
+    numeric tolerance, so a signature boundary can be visited by both
+    adjacent sections. Bar and beat-one rows intentionally remain separate
+    and share timing values rather than being deduplicated.
+    """
     grid_mode = context["grid"]
 
     if grid_mode == "none":
         return
 
+    # The next signature or chosen endpoint bounds this section. Grid rows
+    # follow the active meter independently of clip/event selection; a later sort
+    # will place them alongside source-derived rows at shared times.
     for index, signature_event in enumerate(time_signature_events):
         section_end = (
             time_signature_events[index + 1].beat
@@ -1860,6 +2327,9 @@ def build_grid_events(events, time_signature_events, context, end_beat):
                     beat_position = bar_beat + beat_index * displayed_beat_size
 
                     if beat_position <= section_end + 1e-9:
+                        # A bar and its first displayed beat are distinct exported rows at the
+                        # same position. Copy the bar's timing spine to keep their values identical
+                        # and avoid another tempo/signature lookup.
                         if beat_index == 0:
                             beat_event = build_event_with_shared_timing(
                                 "beat",
@@ -1912,6 +2382,12 @@ def build_parse_options(
     We still collect them when they directly produce events, when clip scale
     data may produce key events, when clip timing is needed for the exported
     end/grid boundary, or when sample references are needed for sample indexes.
+
+    The returned options affect both cost and available evidence. A clip
+    may be needed solely to detect the end or sample rate even when no
+    clip rows are selected. Supplying explicit end/rate overrides can remove
+    those dependencies. Header inspection is reserved for bit-depth or
+    details columns, so lightweight exports avoid optional filesystem work.
     """
     selected_event_types = set(event_types)
     selected_columns = set(columns)
@@ -1920,10 +2396,16 @@ def build_parse_options(
         {"clip_start", "clip_end"}.intersection(selected_event_types)
     )
     needs_clip_keys = "key" in selected_event_types
+    # A grid or song-end marker needs clip timing to infer a boundary unless
+    # the caller supplied one. Omitting clip rows alone does not make clips
+    # irrelevant to the requested result.
     needs_clip_end_for_timeline_length = (
         end_beat_override is None
         and (grid != "none" or "song_end" in selected_event_types)
     )
+    # Without a user-specified target rate, sample-index/media-rate columns
+    # need source sample evidence. Explicit overrides can remove this discovery
+    # work when no other requested field requires media facts.
     needs_detected_sample_rate = (
         sample_rate_override is None
         and bool({"sample_index", "sample_rate", "bit_depth"}.intersection(selected_columns))
@@ -1944,6 +2426,9 @@ def build_parse_options(
     collect_clip_media = collect_clips and (
         needs_detected_sample_rate or needs_clip_media_columns
     )
+    # ALS SampleRef already records default rate information. Header I/O is
+    # reserved for bit depth or richer details rather than every sample-index
+    # export, keeping cheap core maps independent of source-library access.
     inspect_audio_files = collect_clip_media and (
         "bit_depth" in selected_columns or "details" in selected_columns
     )
@@ -1957,7 +2442,14 @@ def build_parse_options(
 
 
 def sorted_events(events):
-    """Sort by wall time, then beat, then event-kind order, then parse order."""
+    """
+    Sort by wall time, then beat, then event-kind order, then parse order.
+
+    Keep simultaneous source rows, generated bar/beat rows, and duplicate
+    markers distinct. The family-priority table gives readable grouping at
+    an equal position; insertion sequence resolves the remaining ties.
+    Changing this order changes exported row order and fixture expectations.
+    """
     return sorted(
         events,
         key=lambda event: (
@@ -1978,7 +2470,21 @@ def extract_timeline(
     sample_rate_override=None,
     precision=DEFAULT_PRECISION,
 ):
-    """Parse the Ableton file and build exported timeline events plus metadata."""
+    """
+    Parse the Ableton file and build exported timeline events plus metadata.
+
+    Return ``(sorted_events, TimelineMetadata)`` without writing outputs.
+    The caller supplies already validated column/event selections, a grid
+    mode, optional nonnegative end beat, positive optional export rate,
+    and nonnegative precision. This function computes optional-data needs
+    first, then parses, normalizes maps, constructs shared lookups, selects
+    metadata, builds each family, and finally sorts the combined events.
+
+    Builders share context but do not normalize source times independently.
+    Keep the construction sequence and append_event tie-breaker together
+    when adding event families. Output selection does not imply source
+    availability: unknown metadata remains explicit rather than fabricated.
+    """
     parse_options = build_parse_options(
         event_types,
         columns,
@@ -1986,6 +2492,9 @@ def extract_timeline(
         end_beat_override,
         sample_rate_override,
     )
+    # 1. Read only the data implied by this export shape.
+    # 2. Normalize initial/duplicate timing points before constructing lookups.
+    # Every event family must use the same normalized maps for consistent timing.
     raw_data = parse_als_timeline_data(als_path, parse_options=parse_options)
     tempo_events = normalized_tempo_events(raw_data.tempo_events)
     time_signature_events = normalized_time_signature_events(
@@ -2008,6 +2517,9 @@ def extract_timeline(
         else detected_end_beat(raw_data, tempo_events, time_signature_events)
     )
     end_seconds = beat_to_seconds(end_beat)
+    # Builders share timing functions, selected families, and formatting
+    # policy through this run-local context. The nested base dictionary contains
+    # exactly the keyword arguments accepted by build_base_event.
     context = {
         "grid": grid,
         "event_types": tuple(event_types),
@@ -2022,6 +2534,9 @@ def extract_timeline(
     }
     events = []
 
+    # Build in a fixed sequence, assigning append_event sequence numbers.
+    # Final chronological/family sorting happens only after all families have
+    # contributed; individual builders do not need to merge sorted streams.
     build_time_signature_events(events, time_signature_events, context)
     build_tempo_events(events, tempo_events, context)
     build_key_events(events, raw_data, context)
@@ -2045,11 +2560,21 @@ def extract_timeline(
         ableton_minor_version=raw_data.minor_version,
     )
 
+    # Only grid generation and the song-end marker use the chosen end beat.
+    # Other families retain their collected source positions, including events
+    # beyond an explicit end override.
     return sorted_events(events), metadata
 
 
 def ensure_parent_directory(path):
-    """Fail early with a clear message when the output directory is missing."""
+    """
+    Fail early with a clear message when the output directory is missing.
+
+    This command does not create missing directories. Validate the
+    chosen parent before opening an output; permission and other open/write
+    failures are translated by the relevant writer. Existing files are
+    written directly, so multiple outputs are not an atomic bundle.
+    """
     parent = path.parent
 
     if parent and not parent.exists():
@@ -2060,7 +2585,15 @@ def ensure_parent_directory(path):
 
 
 def tsv_value(event, column, precision):
-    """Format one selected event column for TSV output."""
+    """
+    Format one selected event column for TSV output.
+
+    Return text for every supported column; unknown numeric values use
+    blank cells and details use a JSON object encoded into one cell.
+    ``csv.writer`` handles separators and quoting after this function.
+    Do not copy JSON's numeric-ID coercion here: textual exports preserve
+    identifier spelling.
+    """
     if column == "wall_time":
         return format_wall_time(event.seconds, precision)
 
@@ -2119,7 +2652,14 @@ def tsv_value(event, column, precision):
 
 
 def json_value(event, column, precision):
-    """Return one selected event column as a JSON-friendly value."""
+    """
+    Return one selected event column as a JSON-friendly value.
+
+    Return typed values, preserving None for unavailable numeric fields.
+    Numeric-looking event IDs become JSON integers; other IDs stay text.
+    Details are a nested object rather than the TSV-encoded JSON string.
+    Column validation normally occurs before this serializer is reached.
+    """
     if column == "wall_time":
         return format_wall_time(event.seconds, precision)
 
@@ -2180,7 +2720,14 @@ def json_value(event, column, precision):
 
 
 def write_tsv(events, output_path, columns, precision, include_heading_row=True):
-    """Write timeline events to a tab-separated file."""
+    """
+    Write timeline events to a tab-separated file.
+
+    Write UTF-8 with explicit newline handling and tab-delimited CSV
+    quoting, so tabs/newlines in labels do not silently create extra cells.
+    The supplied event order and column order are preserved. The file is
+    opened directly for replacement, not through an atomic temporary file.
+    """
     ensure_parent_directory(output_path)
 
     try:
@@ -2207,7 +2754,13 @@ def write_tsv(events, output_path, columns, precision, include_heading_row=True)
 
 
 def metadata_payload(metadata, als_path, precision):
-    """Return JSON-friendly run metadata."""
+    """
+    Return JSON-friendly run metadata.
+
+    Report both requested choices and detected evidence. Source paths are
+    absolute for provenance; this intentionally varies between checkouts.
+    Map/event calculations stay unrounded until this final export boundary.
+    """
     return {
         "generated_by": SCRIPT_NAME,
         "version": SCRIPT_VERSION,
@@ -2231,7 +2784,14 @@ def metadata_payload(metadata, als_path, precision):
 
 
 def build_json_payload(events, metadata, als_path, columns, precision):
-    """Build the structured JSON timeline export payload."""
+    """
+    Build the structured JSON timeline export payload.
+
+    Events contain only selected columns, while metadata is included
+    regardless of that selection. This materializes the JSON representation
+    in memory before writing; the streaming claim applies to XML reading,
+    not to a constant-memory JSON encoder.
+    """
     return {
         "metadata": metadata_payload(metadata, als_path, precision),
         "columns": list(columns),
@@ -2251,7 +2811,14 @@ def write_json_export(
     precision,
     json_format="pretty",
 ):
-    """Write timeline events to JSON in compact or human-readable form."""
+    """
+    Write timeline events to JSON in compact or human-readable form.
+
+    Pretty and compact modes change whitespace only. The complete
+    payload is assembled before opening the output, but output replacement
+    is direct and a late filesystem failure can leave a partial file.
+    Known write failures become TimelineToolError for main to report.
+    """
     ensure_parent_directory(json_path)
     payload = build_json_payload(events, metadata, als_path, columns, precision)
 
@@ -2277,7 +2844,13 @@ def write_json_export(
 
 
 def normalize_column_name(raw_column_name):
-    """Normalize one user-supplied export column name or alias."""
+    """
+    Normalize one user-supplied export column name or alias.
+
+    Whitespace, case, hyphen spelling, and the alias table are accepted
+    at this boundary. An unknown value raises a user-facing error listing
+    valid canonical names; it is not silently omitted from an export.
+    """
     normalized = raw_column_name.strip().lower().replace("-", "_")
     normalized = COLUMN_ALIASES.get(normalized, normalized)
 
@@ -2292,7 +2865,13 @@ def normalize_column_name(raw_column_name):
 
 
 def normalize_event_type(raw_event_type):
-    """Normalize one user-supplied event type."""
+    """
+    Normalize one user-supplied event type.
+
+    Only non-grid event families are selectable here. Generated bar and
+    beat rows are controlled by the separate grid option, keeping those
+    potentially large row sets opt-in even when event types are ``all``.
+    """
     normalized = raw_event_type.strip().lower().replace("-", "_")
 
     if normalized not in ALL_EVENT_TYPES:
@@ -2306,7 +2885,12 @@ def normalize_event_type(raw_event_type):
 
 
 def dedupe(items):
-    """Return items in order, keeping only the first instance of each."""
+    """
+    Return items in order, keeping only the first instance of each.
+
+    First occurrence wins. A set alone would lose the caller's requested
+    column or event-type order, which must survive into TSV/JSON metadata.
+    """
     seen = set()
     deduped = []
 
@@ -2319,7 +2903,13 @@ def dedupe(items):
 
 
 def parse_column_list(raw_columns):
-    """Parse a comma-separated column list from the command line."""
+    """
+    Parse a comma-separated column list from the command line.
+
+    A missing option selects the default columns. Empty comma-separated
+    items are ignored, but a list with no meaningful tokens is an error.
+    ``all`` and ``default`` expand in place before ordered deduplication.
+    """
     if raw_columns is None:
         return DEFAULT_COLUMNS
 
@@ -2348,7 +2938,13 @@ def parse_column_list(raw_columns):
 
 
 def parse_event_type_list(raw_event_types):
-    """Parse a comma-separated event-type list from the command line."""
+    """
+    Parse a comma-separated event-type list from the command line.
+
+    Parsing mirrors column selection, but the allowed names come from
+    ALL_EVENT_TYPES. A completely empty selection is rejected rather than
+    silently exporting only an optional grid.
+    """
     if raw_event_types is None:
         return DEFAULT_EVENT_TYPES
 
@@ -2377,7 +2973,14 @@ def parse_event_type_list(raw_event_types):
 
 
 def parse_args():
-    """Parse command-line arguments and validate simple numeric options."""
+    """
+    Parse command-line arguments and validate simple numeric options.
+
+    Argument parsing handles shape/choice failures and exits with code 2.
+    Numeric guards cover nonnegative precision/end beat and a positive
+    sample rate. Comma-separated column/event aliases are resolved later
+    in run, where their errors use the ordinary TimelineToolError boundary.
+    """
     parser = TimelineArgumentParser(
         description="Extract a precise Ableton arrangement timeline to TSV/JSON.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2481,7 +3084,15 @@ def parse_args():
 
 
 def run(args):
-    """Run the extraction workflow and return the values needed for reporting."""
+    """
+    Run the extraction workflow and return the values needed for reporting.
+
+    Always write the TSV first, then optional JSON from the same events.
+    Return report data instead of printing it; main controls output streams
+    and exit status. Elapsed time starts after argument/path selection and
+    covers parsing, event construction, and writes, as consumed by
+    scripts/benchmark_validation.py.
+    """
     als_path = user_path(args.als_path)
     output_path = user_path(args.output) if args.output else default_output_path(als_path)
     json_path = user_path(args.json) if args.json else None
@@ -2499,6 +3110,9 @@ def run(args):
         precision=args.precision,
     )
 
+    # TSV is the mandatory output and is written before optional JSON. A later
+    # JSON write error is reported as failure, but it does not roll back the TSV;
+    # this workflow does not provide an atomic multi-file transaction.
     write_tsv(
         events,
         output_path=output_path,
@@ -2538,7 +3152,14 @@ def run(args):
 
 
 def main():
-    """CLI entry point."""
+    """
+    CLI entry point.
+
+    Argument errors exit with 2 before the runtime error handler. Known
+    read/export errors print to stderr and exit with 1; a completed workflow
+    prints its summary to stdout and exits with the result's code. Imported
+    helper calls do not run this entry point because of the module guard.
+    """
     args = parse_args()
 
     try:

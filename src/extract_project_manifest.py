@@ -7,6 +7,18 @@ The parser retains one complete top-level track subtree at a time, preserving
 enough parent context for clips, racks, devices, samples, and other file-backed
 assets without building the full uncompressed XML tree in memory.
 
+This module is both the Project Manifest command and the shared extraction
+layer used by check_project_health.py, diff_als_semantic.py, and
+audit_project.py. A "manifest" is an inventory of records read from one
+Live Set; it does not load Live, instantiate plug-ins, or open audio streams.
+Filesystem checks only establish what this computer can find at read time.
+
+Follow main() -> run() -> parse_project_manifest() to understand the CLI.
+Parsing first accumulates records in ProjectManifest, then serializers below
+turn that same object into Markdown, JSON, and tab-separated tables (TSV).
+For cross-report policy, continue to build_health_findings() in
+check_project_health.py or semantic_snapshot() in diff_als_semantic.py.
+
 See ``docs/Project Manifest.md`` for CLI and output documentation.
 
 Author: Evan Musial <evan@evan.engineer>
@@ -38,6 +50,10 @@ SCRIPT_VERSION = "2026.06.15"
 REPORT_TITLE = "Project Manifest Results"
 XML_READ_CHUNK_SIZE = 4 * 1024 * 1024
 
+# These are the XML track/device spellings this extractor recognizes. MainTrack
+# and PreHearTrack are handled through streamed FileRefs instead of TrackRecord
+# entries below. Extending a tag map changes exported counts, health findings,
+# and semantic signatures, so validate all of those consumers together.
 TRACK_TAGS = {
     "AudioTrack": "audio",
     "MidiTrack": "midi",
@@ -59,6 +75,8 @@ PLUGIN_INFO_FORMATS = {
     "Vst3PluginInfo": "VST3",
     "PluginInfo": "Plugin",
 }
+# Extensions are classification hints for file references, not decoder support.
+# Explicit SampleRef context takes precedence over these filename heuristics.
 PRESET_EXTENSIONS = {
     ".adg",
     ".adv",
@@ -82,6 +100,8 @@ AUDIO_EXTENSIONS = {
 }
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mov", ".mp4", ".mpeg", ".mpg"}
 
+# Presentation colors use xterm-256 escape sequences. stream_supports_color()
+# keeps these out of redirected reports and honors the user's NO_COLOR setting.
 ANSI_RESET = "\033[0m"
 ANSI_BOLD = "\033[1m"
 FG_GREEN = "\033[38;5;114m"
@@ -93,20 +113,37 @@ FG_TITLE = "\033[38;5;153m"
 
 
 class ProjectManifestError(Exception):
-    """User-facing runtime error with structured report details."""
+    """Represent a user-facing failure with structured context for CLI reporting.
+
+    problem is the concise explanation; details is an ordered list of label/value
+    pairs such as input path or underlying OS error. main() displays these rather
+    than a traceback. Health, diff, and audit import this same exception type.
+    """
 
     def __init__(self, problem, details=None):
-        """Store the summary and structured detail rows for CLI reporting."""
+        """Store the error summary and an ordered, optional list of report details.
+
+        An omitted or empty details value becomes a fresh list. The exception also
+        initializes Exception's message so normal exception inspection remains useful.
+        """
         super().__init__(problem)
         self.problem = problem
         self.details = details or []
 
 
 class ManifestArgumentParser(argparse.ArgumentParser):
-    """Argparse subclass that reports argument errors like the other tools."""
+    """Format invalid CLI usage using the toolkit's status-report convention.
+
+    Usage failures terminate with code 2 before run() starts. Runtime failures use
+    ProjectManifestError and code 1, so callers can distinguish the two cases.
+    """
 
     def error(self, message):
-        """Report a usage error in the standard CLI format and exit with 2."""
+        """Write an argument error to stderr and stop parsing with exit code 2.
+
+        The status renderer is reused, but no extraction or output-directory creation
+        has happened at this point. This method raises SystemExit rather than returning.
+        """
         print_report(
             "error",
             [("problem", message)],
@@ -118,7 +155,13 @@ class ManifestArgumentParser(argparse.ArgumentParser):
 
 @dataclass
 class TrackRecord:
-    """One top-level Live track as exported in the inventory tables."""
+    """Describe one supported top-level track and the records found inside it.
+
+    track_index is a one-based encounter position assigned by the parser; track_id
+    is Live's stored identifier and may be empty. Type/name/color come from XML.
+    Counts are populated only after the complete subtree has been inspected.
+    Devices in nested racks contribute to the containing top-level track's totals.
+    """
 
     track_index: int
     track_id: str
@@ -137,7 +180,14 @@ class TrackRecord:
 
 @dataclass
 class ClipRecord:
-    """One arrangement/session clip found inside a top-level track."""
+    """Keep one audio or MIDI clip occurrence and its containing track context.
+
+    start_beat/end_beat are raw XML strings in Ableton beat units, not seconds.
+    The optional sample fields also remain strings, preserving missing values as
+    empty strings. Default duration is measured in sample frames and default sample
+    rate in frames per second. area identifies main or freeze sequencer ancestry;
+    an empty area means neither recognized container was found.
+    """
 
     clip_id: str
     clip_type: str
@@ -160,7 +210,13 @@ class ClipRecord:
 
 @dataclass
 class SampleRecord:
-    """Unique sample/audio file reference with aggregated clip usage."""
+    """Aggregate audio-clip references that share the stored sample identity.
+
+    key combines stored paths, original byte size, and original CRC; it is not a
+    content hash calculated by this tool. usage_count counts occurrences, whereas
+    tracks/clips are sets of distinct display names. Resolution is attempted only
+    when a key is first seen; exists reflects a regular file found on this host.
+    """
 
     key: str
     path: str = ""
@@ -178,7 +234,14 @@ class SampleRecord:
 
 @dataclass
 class AssetRecord:
-    """Unique file-backed project asset aggregated across ALS references."""
+    """Aggregate any recognized file-backed reference, including non-audio assets.
+
+    Assets are broader than SampleRecord: they include presets, Max for Live
+    devices, and other FileRef contexts. Paths, original byte size, and CRC remain
+    stored strings. Context sets collect distinct reference kinds, track names,
+    and device names. inside_project is containment under the ALS file's directory,
+    not proof that Live's Collect All and Save operation was performed.
+    """
 
     key: str
     asset_type: str
@@ -197,7 +260,14 @@ class AssetRecord:
 
 @dataclass
 class DeviceRecord:
-    """One device, native effect, plugin, or Max for Live device."""
+    """Describe a device occurrence within one top-level track's device traversal.
+
+    device_index is one-based across all Devices containers visited in that track,
+    including nested racks. It is not a globally stable plug-in identity. Enabled
+    and placeholder use "true", "false", or an empty string for unavailable data.
+    Category separates third-party plug-ins from the native/Max for Live grouping;
+    these classifications describe the file, not whether a device can load here.
+    """
 
     track_index: int
     track_id: str
@@ -219,7 +289,14 @@ class DeviceRecord:
 
 @dataclass
 class ProjectManifest:
-    """Complete parsed project inventory."""
+    """Own the complete exported inventory for one source Live Set.
+
+    Track, clip, and device lists retain traversal order. Sample and asset maps
+    deduplicate by stored-reference keys while preserving occurrence counts and
+    context sets. Each instance owns fresh mutable collections via default_factory.
+    Timing counts are raw events from LocatorXMLCollector, before tempo-map
+    normalization; all three remain zero if recognized timing data is invalid.
+    """
 
     source_file: str
     ableton_creator: str = ""
@@ -236,7 +313,11 @@ class ProjectManifest:
 
 
 def stream_supports_color(stream):
-    """Return True when ANSI/xterm-256 color should be emitted."""
+    """Return whether this specific output stream should receive ANSI colors.
+
+    Redirected streams stay plain, NO_COLOR disables styling, and TERM=dumb avoids
+    terminal control sequences. The supplied stream may be stdout or stderr.
+    """
     return (
         hasattr(stream, "isatty")
         and stream.isatty()
@@ -246,7 +327,11 @@ def stream_supports_color(stream):
 
 
 def colorize(text, color, *, stream=sys.stdout, bold=False):
-    """Wrap text in ANSI styling when the target stream supports it."""
+    """Return styled text for a compatible stream, or the input text unchanged.
+
+    This does not write output. Reset codes are appended so one field's color
+    cannot accidentally style following fields in the same report.
+    """
     if not stream_supports_color(stream):
         return text
 
@@ -255,14 +340,22 @@ def colorize(text, color, *, stream=sys.stdout, bold=False):
 
 
 def print_kv(label, value, *, stream=sys.stdout):
-    """Print one stable key/value report row."""
+    """Write one indented, aligned label/value row to the requested stream.
+
+    Values are converted to text only for presentation. The label width is a
+    minimum, so unusually long labels are not truncated.
+    """
     label_text = colorize(f"{label:<10}", FG_MUTED, stream=stream)
     value_text = colorize(str(value), FG_VALUE, stream=stream)
     print(f"  {label_text} {value_text}", file=stream)
 
 
 def print_report(status, rows, *, stream=sys.stdout, status_color=FG_GREEN):
-    """Print a compact CLI report matching the other tools."""
+    """Write the CLI report title, status, and caller-ordered detail rows.
+
+    This presentation helper does not choose exit codes or severity. main() passes
+    the policy result from run(), keeping display separate from extraction.
+    """
     title = colorize(REPORT_TITLE, FG_TITLE, stream=stream, bold=True)
     print(title, file=stream)
     print_kv("status", colorize(status, status_color, stream=stream), stream=stream)
@@ -272,27 +365,48 @@ def print_report(status, rows, *, stream=sys.stdout, status_color=FG_GREEN):
 
 
 def format_elapsed(started_at):
-    """Return elapsed wall-clock time with stable CLI precision."""
+    """Format seconds elapsed since a perf_counter start reading.
+
+    The caller must use the same monotonic clock for started_at. Three decimal
+    places form the elapsed field consumed by scripts/benchmark_validation.py.
+    """
     return f"{time.perf_counter() - started_at:.3f}s"
 
 
 def display_path(path):
-    """Return an absolute, expanded path for CLI and JSON output."""
+    """Return an expanded absolute path for reports without requiring existence.
+
+    resolve(strict=False) normalizes components and any resolvable symlinks. This
+    is presentation/canonicalization, not a check that the target file is present.
+    """
     return str(Path(path).expanduser().resolve(strict=False))
 
 
 def user_path(raw_path):
-    """Expand a user-provided path without requiring it to exist."""
+    """Expand a user-provided home shorthand while retaining relative-path meaning.
+
+    Relative CLI paths remain relative to the process working directory. Input
+    existence and readability are checked later when the parser opens the file.
+    """
     return Path(raw_path).expanduser()
 
 
 def default_output_dir(als_path):
-    """Return the default project manifest output directory."""
+    """Place the default report directory under the current working directory.
+
+    The full input filename is retained, including .als; the resulting sibling in
+    the current directory is named <filename>.project-manifest. It is not placed
+    alongside an input located in some other directory.
+    """
     return Path.cwd() / f"{als_path.name}.project-manifest"
 
 
 def ensure_output_dir(path):
-    """Create the report directory if it does not already exist."""
+    """Create the report directory and missing parents, or raise a reportable error.
+
+    Existing directories are reused, so later writers may replace named report
+    files. This does not clear old outputs or provide a transactional bundle.
+    """
     try:
         path.mkdir(parents=True, exist_ok=True)
     except PermissionError as exc:
@@ -308,14 +422,24 @@ def ensure_output_dir(path):
 
 
 def bool_text(raw_value):
-    """Normalize Ableton true/false strings for manifest output."""
+    """Normalize an optional XML boolean to "true", "false", or an empty string.
+
+    Missing/empty stays unknown. Only case-insensitive text "true" is true;
+    every other nonempty value becomes false. Do not treat this as a general
+    numeric or human-language boolean parser.
+    """
     if raw_value is None or raw_value == "":
         return ""
     return "true" if str(raw_value).lower() == "true" else "false"
 
 
 def value_at(element, path, default=""):
-    """Return an Ableton element's Value attribute at a simple ElementTree path."""
+    """Read a Value attribute at an ElementTree child path, using the supplied default.
+
+    Paths describe XML structure, not filesystem paths. A missing element or a
+    missing Value attribute returns default; a present empty attribute stays empty.
+    Callers must supply a real Element rather than None.
+    """
     found = element.find(path)
     if found is None:
         return default
@@ -323,7 +447,11 @@ def value_at(element, path, default=""):
 
 
 def first_value_at(element, paths, default=""):
-    """Return the first non-empty Value attribute found at any path."""
+    """Read the first nonempty Value from the supplied XML paths in priority order.
+
+    Empty strings and None fall through to the next candidate. This order is
+    significant when Live stores multiple names or preset-reference forms.
+    """
     for path in paths:
         value = value_at(element, path, "")
         if value not in ("", None):
@@ -332,7 +460,11 @@ def first_value_at(element, paths, default=""):
 
 
 def direct_child_value(element, tag_name, default=""):
-    """Return a direct child Value attribute without walking into grandchildren."""
+    """Read a Value from one named direct child without searching descendants.
+
+    Device subtrees may contain similarly named children inside nested plug-ins or
+    racks. Restricting the lookup prevents those values from naming the outer device.
+    """
     child = element.find(f"./{tag_name}")
     if child is None:
         return default
@@ -340,14 +472,22 @@ def direct_child_value(element, tag_name, default=""):
 
 
 def safe_text(value):
-    """Collapse arbitrary Ableton text into one TSV/Markdown-safe line."""
+    """Collapse embedded line breaks while preserving other text for report cells.
+
+    None becomes an empty string. This helper is not complete CSV or Markdown
+    escaping: TSV writers still use csv.writer and Markdown tables escape pipes.
+    """
     if value is None:
         return ""
     return " ".join(str(value).splitlines())
 
 
 def display_device_type(device_type):
-    """Convert a CamelCase device tag into a readable fallback name."""
+    """Build a readable fallback label from a device's CamelCase XML tag.
+
+    This is presentation only, including special handling for EQ and MX. It must
+    not be used to infer vendor identity or match installed plug-in binaries.
+    """
     if not device_type:
         return ""
     spaced = re.sub(r"(?<!^)(?=[A-Z])", " ", device_type)
@@ -355,14 +495,26 @@ def display_device_type(device_type):
 
 
 def candidate_sample_paths(clip, als_path):
-    """Return possible filesystem paths for one audio clip source."""
+    """Return ordered path candidates for a clip's sample reference.
+
+    The shared asset resolver owns absolute-versus-relative precedence. This
+    wrapper keeps sample resolution consistent with the broader asset inventory.
+    """
     return candidate_asset_paths(clip.path, clip.relative_path, als_path)
 
 
 def candidate_asset_paths(path, relative_path, als_path):
-    """Return possible filesystem paths for one file-backed project asset."""
+    """Build deduplicated candidate paths in stored-path then relative-path order.
+
+    RelativePath is interpreted against the ALS file's directory unless already
+    absolute. The stored Path receives home expansion but no existence check here.
+    Deduplication uses the path text, so distinct spellings of the same resolved
+    file can remain separate candidates. The first existing regular file wins later.
+    """
     candidates = []
 
+    # Prefer the explicit stored path, but keep the relative reference as a
+    # fallback for projects moved between computers or directories.
     if path:
         candidates.append(Path(path).expanduser())
 
@@ -373,6 +525,8 @@ def candidate_asset_paths(path, relative_path, als_path):
     deduped = []
     seen = set()
 
+    # Deduplicate before probing disk. Preserve candidate order because the
+    # resolver uses the first usable file rather than the newest or largest.
     for candidate in candidates:
         key = str(candidate)
         if key in seen:
@@ -384,7 +538,12 @@ def candidate_asset_paths(path, relative_path, als_path):
 
 
 def path_is_inside(candidate, root):
-    """Return True when candidate is inside root, with Python 3.9 support."""
+    """Test lexical containment of normalized Path objects, including root itself.
+
+    Callers resolve candidate and root before calling when symlinks matter.
+    relative_to supplies Python 3.9-compatible containment without string-prefix
+    mistakes such as treating /project-extra as a child of /project.
+    """
     try:
         candidate.relative_to(root)
     except ValueError:
@@ -393,9 +552,16 @@ def path_is_inside(candidate, root):
 
 
 def asset_type_for(reference_type, path, relative_path):
-    """Classify a FileRef using its ALS context and filename extension."""
+    """Classify a FileRef by its parent context and lowercase filename extension.
+
+    Context takes priority for SampleRef; a sample with an unexpected extension
+    still counts as a sample. Extension-based categories are an inventory aid,
+    not validation of a file's contents or a claim that Live can decode it.
+    """
     suffix = Path(path or relative_path).suffix.lower()
 
+    # Apply context rules before extension heuristics. A preset or source
+    # reference may carry the same suffix as a regular audio asset.
     if reference_type == "SampleRef":
         return "sample"
     if suffix == ".amxd":
@@ -412,7 +578,12 @@ def asset_type_for(reference_type, path, relative_path):
 
 
 def asset_key_for_reference(asset):
-    """Build a stable dedupe key for one file-backed asset reference."""
+    """Build the asset deduplication key from type and original reference fields.
+
+    A unit-separator character joins the fields. Include both paths and recorded
+    size/CRC so references are not collapsed merely because their display names
+    match. Local resolution results are excluded, keeping identity file-derived.
+    """
     return "\x1f".join(
         (
             asset.asset_type,
@@ -425,7 +596,11 @@ def asset_key_for_reference(asset):
 
 
 def nearest_device_record(element, parent_map, device_records):
-    """Return the nearest containing device record for an XML element."""
+    """Walk XML parents to find the innermost device owning a file reference.
+
+    parent_map and device_records must belong to the same retained track subtree.
+    None means no recognized device ancestor; a track-level asset is still valid.
+    """
     current = parent_map.get(element)
 
     while current is not None:
@@ -437,7 +612,13 @@ def nearest_device_record(element, parent_map, device_records):
 
 
 def asset_record_from_file_ref(file_ref, track, parent_map, device_records):
-    """Convert one non-empty ALS FileRef into an AssetRecord."""
+    """Convert a track-local FileRef to an asset occurrence, or skip an empty one.
+
+    A pathless SampleRef may still have useful stored size/CRC identity. Other
+    reference types require a path. The returned occurrence starts with usage 1
+    and has not yet been resolved; update_asset_manifest performs that work once
+    for each unique key after track parsing supplies its device ownership.
+    """
     parent = parent_map.get(file_ref)
     reference_type = parent.tag if parent is not None else "FileRef"
     path = value_at(file_ref, "./Path")
@@ -445,6 +626,8 @@ def asset_record_from_file_ref(file_ref, track, parent_map, device_records):
     original_file_size = value_at(file_ref, "./OriginalFileSize")
     original_crc = value_at(file_ref, "./OriginalCrc")
 
+    # Skip structurally present but empty references. SampleRef is the one
+    # exception where size/CRC alone can still identify useful recorded metadata.
     has_path = bool(path or relative_path)
     if not has_path and reference_type != "SampleRef":
         return None
@@ -471,7 +654,12 @@ def asset_record_from_file_ref(file_ref, track, parent_map, device_records):
 
 
 def streamed_asset_record(file_ref, reference_type, track_name):
-    """Convert a FileRef outside parsed track subtrees into an AssetRecord."""
+    """Build a file-reference occurrence outside retained top-level track subtrees.
+
+    MainTrack and PreHearTrack use this path because their XML is cleared while
+    streaming. It applies the same inclusion/key rules as track-local references,
+    but only a known track label is available; no device-parent map is retained.
+    """
     path = value_at(file_ref, "./Path")
     relative_path = value_at(file_ref, "./RelativePath")
     original_file_size = value_at(file_ref, "./OriginalFileSize")
@@ -499,7 +687,12 @@ def streamed_asset_record(file_ref, reference_type, track_name):
 
 
 def sample_key_for_clip(clip):
-    """Build a stable dedupe key for a sample reference."""
+    """Build a sample key from stored path, relative path, byte size, and CRC.
+
+    Clip names, track names, rate, and duration do not participate in identity.
+    Consequently the first occurrence supplies rate/duration metadata and later
+    occurrences add usage/context rather than replacing those first values.
+    """
     return "\x1f".join(
         (
             clip.path,
@@ -511,7 +704,11 @@ def sample_key_for_clip(clip):
 
 
 def clip_area(clip, parent_map):
-    """Identify whether a clip came from the main sequencer or freeze data."""
+    """Find the nearest recognized main or freeze sequencer ancestor of a clip.
+
+    An empty return value preserves the fact that this parser did not recognize
+    the clip's playback area; it does not assert that the clip is unused.
+    """
     current = parent_map.get(clip)
 
     while current is not None:
@@ -525,7 +722,11 @@ def clip_area(clip, parent_map):
 
 
 def chain_path_for_device(device, parent_map):
-    """Return a short path showing whether a device lives inside a nested rack."""
+    """Describe containing Devices/DeviceChain structure from outermost to innermost.
+
+    The path records structural tag names, not rack display names or stable rack
+    IDs. It helps a person locate nested devices but is not a reconstruction key.
+    """
     names = []
     current = parent_map.get(device)
 
@@ -538,7 +739,12 @@ def chain_path_for_device(device, parent_map):
 
 
 def plugin_info_for_device(device):
-    """Return the first plugin-info element under a device, if one exists."""
+    """Return the first direct child of PluginDesc when that container exists.
+
+    The observed device schema puts the relevant AU/VST information there. This
+    helper does not search arbitrary descendants, avoiding a nested device's info.
+    Unknown child tags are still returned for best-effort name/vendor extraction.
+    """
     plugin_desc = device.find("./PluginDesc")
     if plugin_desc is None:
         return None
@@ -550,7 +756,12 @@ def plugin_info_for_device(device):
 
 
 def preset_name_for_device(device):
-    """Return a detected preset name without mistaking plugin names for presets."""
+    """Read known explicit preset fields, then fall back to a preset-reference path.
+
+    Plug-in product names are not assumed to be preset names. The fallback may be
+    a complete file path rather than a short preset title; callers preserve it as
+    detected rather than inferring what the device currently sounds like.
+    """
     plugin_info = plugin_info_for_device(device)
 
     if plugin_info is not None:
@@ -574,7 +785,13 @@ def preset_name_for_device(device):
 
 
 def device_record_from_element(device, track, device_index, parent_map):
-    """Extract one DeviceRecord from a device XML subtree."""
+    """Extract names, classification, and state for one device occurrence.
+
+    track provides the containing top-level context and device_index is assigned
+    by parse_track_element. Explicit user names override plug-in names; readable
+    XML tags are the last fallback. Missing manufacturer becomes Ableton for the
+    native/Max grouping and Unknown for third-party formats. No plug-in is loaded.
+    """
     plugin_info = plugin_info_for_device(device)
     user_name = direct_child_value(device, "UserName")
     plugin_name = value_at(plugin_info, "./Name") if plugin_info is not None else ""
@@ -583,12 +800,16 @@ def device_record_from_element(device, track, device_index, parent_map):
     )
     plugin_format = ""
 
+    # Prefer the plug-in description's recognized format. Older or incomplete
+    # records may only expose a device tag, so retain a second fallback path.
     if plugin_info is not None:
         plugin_format = PLUGIN_INFO_FORMATS.get(plugin_info.tag, "")
 
     if not plugin_format:
         plugin_format = PLUGIN_DEVICE_FORMATS.get(device.tag, "Ableton Native")
 
+    # Classification is file metadata. Max for Live stays with the native
+    # category here even though its device files also appear in the asset list.
     category = (
         "third_party_plugin"
         if plugin_format not in ("Ableton Native", "Max for Live")
@@ -625,12 +846,15 @@ def device_record_from_element(device, track, device_index, parent_map):
 
 
 def parse_track_element(track_element, track_index, als_path):
-    """
-    Extract inventory records from one complete top-level track subtree.
+    """Extract records from one complete supported top-level track subtree.
 
-    The parent map preserves rack and freeze-context relationships that are not
-    available from an element alone. Sample and asset occurrences are returned
-    as updates so the caller can merge them into project-wide deduplicated maps.
+    The caller owns the Element until this function returns and clears it only
+    afterward. Building a parent map enables nested-rack and freeze ancestry.
+    Passes collect clips, then devices, then assets, because assets can refer to
+    device records built in the preceding pass. The returned tuple contains the
+    track, clip/device lists, and unresolved sample/asset occurrences for merging.
+    als_path is accepted as part of the extraction interface; path resolution is
+    performed by the caller's merge functions, not within this track walk.
     """
     track = TrackRecord(
         track_index=track_index,
@@ -639,6 +863,9 @@ def parse_track_element(track_element, track_index, als_path):
         name=first_value_at(track_element, ("./Name/UserName",), track_element.tag),
         color=value_at(track_element, "./Color"),
     )
+    # ElementTree children do not know their parent. Build this temporary reverse
+    # map once while the complete track is retained; nothing in it survives the
+    # track's later clear(), and exported records contain ordinary values instead.
     parent_map = {child: parent for parent in track_element.iter() for child in parent}
     clips = []
     devices = []
@@ -646,6 +873,8 @@ def parse_track_element(track_element, track_index, als_path):
     asset_updates = []
     device_records = {}
 
+    # 1. Find every supported clip under this top-level track, including clips
+    # inside freeze data. Copy values now because the XML subtree will be cleared.
     for clip in track_element.iter():
         if clip.tag not in CLIP_TAGS:
             continue
@@ -690,6 +919,8 @@ def parse_track_element(track_element, track_index, als_path):
         )
         clips.append(record)
 
+        # Counts describe occurrences, including disabled and frozen material.
+        # Those conditions matter to handoff reports even if the clip does not play.
         if record.disabled == "true":
             track.disabled_clip_count += 1
         if record.area == "freeze":
@@ -701,6 +932,9 @@ def parse_track_element(track_element, track_index, als_path):
         elif clip_type == "midi":
             track.midi_clip_count += 1
 
+    # 2. Visit each Devices container, including nested racks. The index counts
+    # all encountered devices within this top-level track rather than restarting
+    # inside each rack. Save element-to-record links for the following asset pass.
     for devices_element in track_element.iter("Devices"):
         for device in list(devices_element):
             device_index = len(devices) + 1
@@ -713,6 +947,9 @@ def parse_track_element(track_element, track_index, als_path):
             devices.append(record)
             device_records[device] = record
 
+    # 3. Associate file references with their nearest recognized device after
+    # all device records exist. Resolve and deduplicate only after returning to
+    # the project-level merge, which can see occurrences from earlier tracks.
     for file_ref in track_element.iter("FileRef"):
         asset = asset_record_from_file_ref(
             file_ref,
@@ -734,7 +971,13 @@ def parse_track_element(track_element, track_index, als_path):
 
 
 def update_sample_manifest(samples, clip, als_path):
-    """Merge one audio clip source into the unique sample manifest."""
+    """Merge a clip's sample into the supplied map, resolving only its first occurrence.
+
+    samples is mutated in place. Resolution tries candidates until a regular
+    file is found; if none exists, the last tried path remains as diagnostic
+    resolved_path with exists false. Every occurrence increments usage even when
+    repeated track/clip names add no new entries to the context sets.
+    """
     key = sample_key_for_clip(clip)
 
     if key not in samples:
@@ -748,6 +991,8 @@ def update_sample_manifest(samples, clip, als_path):
             default_duration_samples=clip.default_duration_samples,
         )
 
+        # Probe each candidate at most once for this stored sample key. The last
+        # failed candidate remains diagnostic context if no regular file exists.
         for candidate in candidate_sample_paths(clip, als_path):
             sample.resolved_path = str(candidate)
             sample.exists = candidate.exists() and candidate.is_file()
@@ -757,6 +1002,8 @@ def update_sample_manifest(samples, clip, als_path):
 
         samples[key] = sample
 
+    # A repeated reference still adds one use. Sets retain distinct display
+    # names, so two clips with the same name increase usage without adding labels.
     sample = samples[key]
     sample.usage_count += 1
     sample.tracks.add(clip.track_name)
@@ -764,12 +1011,20 @@ def update_sample_manifest(samples, clip, als_path):
 
 
 def resolve_asset_record(asset, als_path):
-    """Resolve one unique asset after repeated references have been aggregated."""
+    """Resolve a unique asset when it is first inserted into the manifest.
+
+    The asset is mutated in place. Choose the first existing regular file, or the
+    first candidate as a diagnostic path when all are missing. Missing paths can
+    still be classified as inside/outside the project using non-strict resolution.
+    With no candidates, leave the record's empty path and false flags unchanged.
+    """
     candidates = candidate_asset_paths(asset.path, asset.relative_path, als_path)
     selected = next(
         (candidate for candidate in candidates if candidate.exists() and candidate.is_file()),
         candidates[0] if candidates else None,
     )
+    # Pathless sample references can carry only size/CRC. They remain useful
+    # inventory rows even though no local existence or containment check is possible.
     if selected is None:
         return
 
@@ -783,7 +1038,13 @@ def resolve_asset_record(asset, als_path):
 
 
 def update_asset_manifest(assets, asset, als_path):
-    """Merge one FileRef occurrence into the unique asset inventory."""
+    """Resolve the first occurrence of a key and merge later reference context.
+
+    assets is mutated in place; repeated references do not trigger another round
+    of filesystem lookups. Counts are added, sets are unioned, and any supplied
+    positive existence/containment evidence is retained. This function aggregates
+    reference occurrences, not distinct files by content.
+    """
     if asset.key not in assets:
         resolve_asset_record(asset, als_path)
         assets[asset.key] = asset
@@ -801,18 +1062,25 @@ def update_asset_manifest(assets, asset, als_path):
 
 
 def parse_project_manifest(als_path):
-    """
-    Stream an Ableton session into a project manifest.
+    """Read one plain-XML or gzipped Live Set into a reusable ProjectManifest.
 
-    Only one complete top-level track subtree is retained at a time, which keeps
-    memory bounded while still supporting parent-aware clip, device, and rack
-    inspection. File references outside normal tracks are collected as they
-    close so Main and PreHear assets are not lost. The shared locator collector
-    reads timing attributes during this same traversal, before elements clear.
+    The input Path is opened once. ElementTree retains each supported top-level
+    track until its close event so track-local ancestry can be inspected, then
+    clears it before continuing. FileRef children outside those tracks survive
+    until their FileRef closes, allowing Main/PreHear assets to be extracted.
+
+    A LocatorXMLCollector borrows the same path stack and sees timing attributes
+    before any XML clears. It supplies raw occurrence counts, not normalized maps.
+    Malformed recognized timing disables all three counts but preserves inventory
+    extraction. Filesystem, decompression, and malformed XML failures instead
+    raise ProjectManifestError with a reportable input-path context.
     """
     manifest = ProjectManifest(
         source_file=display_path(als_path),
     )
+    # The parser and timing collector share this mutable ancestry stack. Append
+    # before notifying the collector, and notify closing records before popping.
+    # No collector callback owns or changes the stack itself.
     path = []
     timing = LocatorXMLCollector(path)
     track_index = 0
@@ -823,6 +1091,9 @@ def parse_project_manifest(als_path):
             first_two_bytes = als_file.read(2)
             als_file.seek(0)
 
+            # Inspect the gzip magic bytes rather than trusting the .als suffix. The
+            # inner context closes the selected stream on success or failure; the outer
+            # context also owns the underlying file when gzip wraps it.
             xml_stream = (
                 gzip.GzipFile(fileobj=als_file)
                 if first_two_bytes == b"\x1f\x8b"
@@ -844,6 +1115,8 @@ def parse_project_manifest(als_path):
                                 # timing data while still exporting the inventory.
                                 timing = None
 
+                        # Capture creator/schema metadata from the root; do not confuse the file
+                        # format version fields with the installed Live version on this computer.
                         if element.tag == "Ableton":
                             manifest.ableton_creator = element.attrib.get("Creator", "")
                             manifest.ableton_major_version = element.attrib.get(
@@ -853,6 +1126,9 @@ def parse_project_manifest(als_path):
                                 "MinorVersion", ""
                             )
 
+                        # Only tracks directly under recognized top-level containers begin a
+                        # retained subtree. Nested rack structures are inspected later as part of
+                        # their owning track, not promoted to independent project tracks.
                         if element.tag in TRACK_TAGS and len(path) >= 3:
                             parent_tag = path[-2]
 
@@ -860,6 +1136,9 @@ def parse_project_manifest(als_path):
                                 active_track_depth = len(path)
                         continue
 
+                    # The collector has copied start attributes, so it can finalize an envelope
+                    # or locator before ElementTree children are cleared. Once invalid, timing
+                    # stays disabled for the rest of this file; partial counts are not published.
                     if timing is not None and element.tag in LOCATOR_XML_INTERESTING_END_TAGS:
                         try:
                             timing.end_element(element.tag)
@@ -900,6 +1179,9 @@ def parse_project_manifest(als_path):
                             for asset in asset_updates:
                                 update_asset_manifest(manifest.assets, asset, als_path)
 
+                        # All exported records have been copied into project-owned collections.
+                        # Release the track XML only after sample and asset merges finish, and skip
+                        # the generic close-event cleanup to avoid popping this path level twice.
                         active_track_depth = None
                         path.pop()
                         element.clear()
@@ -922,6 +1204,9 @@ def parse_project_manifest(als_path):
                         if asset is not None:
                             update_asset_manifest(manifest.assets, asset, als_path)
 
+                    # Outside a retained track, keep direct FileRef children alive until the
+                    # parent FileRef closes. Clearing a Path child immediately would erase the
+                    # Value attribute needed by streamed_asset_record on the next close event.
                     preserve_for_file_ref = (
                         active_track_depth is None
                         and len(path) >= 2
@@ -959,6 +1244,9 @@ def parse_project_manifest(als_path):
             [("path", display_path(als_path)), ("detail", exc)],
         ) from exc
 
+    # Publish raw occurrence counts only after the XML traversal completes.
+    # Do not normalize duplicate/pre-zero tempo events here: the inventory counts
+    # records in the file, while locator exports build a normalized timing map.
     if timing is not None:
         manifest.locator_count = len(timing.locator_sources)
         manifest.tempo_event_count = len(timing.tempo_changes)
@@ -967,7 +1255,12 @@ def parse_project_manifest(als_path):
 
 
 def sample_records(manifest):
-    """Return sample records in stable path/name order."""
+    """Return a new, deterministically ordered list of unique sample records.
+
+    Records themselves are shared with the manifest; only the outer list is new.
+    Case-insensitive stored paths then CRC establish report ordering, independent
+    of which referencing clip was encountered first.
+    """
     return sorted(
         manifest.samples.values(),
         key=lambda sample: (
@@ -979,7 +1272,11 @@ def sample_records(manifest):
 
 
 def asset_records(manifest):
-    """Return assets in stable type/path order."""
+    """Return a new list of shared asset records ordered by type, paths, and CRC.
+
+    This ordering is reused by health checks and serializers so their rows agree.
+    It does not mutate the insertion order of the manifest's asset map.
+    """
     return sorted(
         manifest.assets.values(),
         key=lambda asset: (
@@ -992,12 +1289,20 @@ def asset_records(manifest):
 
 
 def plugin_records(manifest):
-    """Return plugin/effect manifest records, including native Ableton devices."""
+    """Return a shallow device-list copy that includes native and Max devices too.
+
+    Despite the helper's historical name, it is not a third-party-only filter.
+    Consumers such as health checks examine category when they need that subset.
+    """
     return list(manifest.devices)
 
 
 def plugins_by_author(manifest):
-    """Return devices sorted by manufacturer/author, then name."""
+    """Sort all device records by manufacturer, name, track, then device position.
+
+    Device records are shared with the manifest. Lowercase text provides stable
+    case-insensitive display order; no vendor identities are merged by this view.
+    """
     return sorted(
         plugin_records(manifest),
         key=lambda item: (
@@ -1010,7 +1315,11 @@ def plugins_by_author(manifest):
 
 
 def plugins_by_name(manifest):
-    """Return devices sorted by effect/plugin name, then manufacturer."""
+    """Sort all devices by displayed name, manufacturer, track, then device position.
+
+    This is another view of the same full device inventory, including native
+    effects. It does not drop duplicate occurrences or inspect installed versions.
+    """
     return sorted(
         plugin_records(manifest),
         key=lambda item: (
@@ -1023,13 +1332,23 @@ def plugins_by_name(manifest):
 
 
 def summary_payload(manifest):
-    """Return high-level project counts."""
+    """Calculate project counts from the current manifest without reparsing the set.
+
+    Distinguish occurrence counts from unique sample/asset keys: one file used by
+    many clips contributes many references but one unique entry. Native counts
+    include every device outside the third_party_plugin category. Missing/external
+    metrics reflect this host's earlier resolution results, while timing counts
+    are copied from the raw collector. Consumers depend on these named metrics.
+    """
     sample_list = sample_records(manifest)
     assets = asset_records(manifest)
     devices = plugin_records(manifest)
     third_party = [item for item in devices if item.category == "third_party_plugin"]
     native = [item for item in devices if item.category != "third_party_plugin"]
 
+    # Reference totals add usage counts; unique totals count deduplication keys.
+    # Keep these separate when changing identity rules, because health and audit
+    # reports expose both and semantic diffs compare the named metrics.
     return {
         "track_count": len(manifest.tracks),
         "audio_track_count": sum(1 for item in manifest.tracks if item.track_type == "audio"),
@@ -1065,7 +1384,11 @@ def summary_payload(manifest):
 
 
 def track_to_dict(track):
-    """Convert a track record to a JSON-friendly dict."""
+    """Expose track identity and counters using the JSON schema field names.
+
+    The returned dictionary is new; values describe the already parsed record.
+    Keep field names compatible with manifest_payload(), TSV views, and consumers.
+    """
     return {
         "track_index": track.track_index,
         "track_id": track.track_id,
@@ -1084,7 +1407,11 @@ def track_to_dict(track):
 
 
 def clip_to_dict(clip):
-    """Convert a clip record to a JSON-friendly dict."""
+    """Expose a clip occurrence while preserving raw timing and sample strings.
+
+    The returned dictionary is new; values describe the already parsed record.
+    Keep field names compatible with manifest_payload(), TSV views, and consumers.
+    """
     return {
         "clip_id": clip.clip_id,
         "clip_type": clip.clip_type,
@@ -1107,7 +1434,11 @@ def clip_to_dict(clip):
 
 
 def sample_to_dict(sample):
-    """Convert a sample record to a JSON-friendly dict."""
+    """Expose a unique sample, sorting its context sets for deterministic JSON.
+
+    The returned dictionary is new; values describe the already parsed record.
+    Keep field names compatible with manifest_payload(), TSV views, and consumers.
+    """
     return {
         "path": sample.path,
         "relative_path": sample.relative_path,
@@ -1124,7 +1455,11 @@ def sample_to_dict(sample):
 
 
 def asset_to_dict(asset):
-    """Convert an asset record to a JSON-friendly dict."""
+    """Expose a unique asset with sorted context and host resolution facts.
+
+    The returned dictionary is new; values describe the already parsed record.
+    Keep field names compatible with manifest_payload(), TSV views, and consumers.
+    """
     return {
         "asset_type": asset.asset_type,
         "path": asset.path,
@@ -1142,7 +1477,11 @@ def asset_to_dict(asset):
 
 
 def device_to_dict(device):
-    """Convert a device record to a JSON-friendly dict."""
+    """Expose a device occurrence without changing unknown state into booleans.
+
+    The returned dictionary is new; values describe the already parsed record.
+    Keep field names compatible with manifest_payload(), TSV views, and consumers.
+    """
     return {
         "track_index": device.track_index,
         "track_id": device.track_id,
@@ -1164,7 +1503,12 @@ def device_to_dict(device):
 
 
 def manifest_payload(manifest):
-    """Return the full JSON payload."""
+    """Assemble the complete JSON-ready view of a manifest and its sorted views.
+
+    Explicit serializers below define the public field names. Sets become sorted
+    arrays, and plugin views intentionally repeat device data in different orders
+    for downstream convenience. No XML or filesystem work happens during assembly.
+    """
     return {
         "metadata": {
             "generated_by": SCRIPT_NAME,
@@ -1188,7 +1532,14 @@ def manifest_payload(manifest):
 
 
 def write_tsv(path, headers, rows):
-    """Write one TSV table."""
+    """Replace one UTF-8 TSV file using the supplied header and row order.
+
+    The parent directory must already exist. csv.writer handles quoting tabs and
+    embedded newlines, and the explicit newline policy keeps exports consistent.
+    Permission/OS failures become ProjectManifestError. Writes go directly to the
+    destination, so an interrupted write can leave a partial file. The caller
+    must keep output Paths distinct from source files; there is no collision guard.
+    """
     try:
         with path.open("w", encoding="utf-8", newline="") as out:
             writer = csv.writer(out, delimiter="\t", lineterminator="\n")
@@ -1207,9 +1558,17 @@ def write_tsv(path, headers, rows):
 
 
 def write_tsv_outputs(manifest, output_dir):
-    """Write all TSV tables and return their paths."""
+    """Write seven detailed tables into an existing directory and return their Paths.
+
+    Track/clip/device rows preserve source encounter order; unique asset/sample
+    rows and the two manufacturer/name views use deterministic sorting helpers.
+    All device tables share the same column schema, including native effects.
+    Header and row tuple order must be kept in sync when adding a column.
+    """
     outputs = []
 
+    # Write source-ordered occurrence tables first. Header tuples are the
+    # external spreadsheet schema and must align positionally with each row tuple.
     tracks_path = output_dir / "tracks.tsv"
     write_tsv(
         tracks_path,
@@ -1294,6 +1653,9 @@ def write_tsv_outputs(manifest, output_dir):
     )
     outputs.append(clips_path)
 
+    # The unified asset table includes samples plus non-audio references. The
+    # following sample table remains separate for sample-specific rate, duration,
+    # and clip-name context that the broader asset records do not contain.
     assets_path = output_dir / "assets.tsv"
     write_tsv(
         assets_path,
@@ -1366,6 +1728,8 @@ def write_tsv_outputs(manifest, output_dir):
     )
     outputs.append(samples_path)
 
+    # All three device views share these columns. They include native effects
+    # as well as third-party plug-ins; the two sorted views are not extra devices.
     devices_path = output_dir / "devices.tsv"
     device_headers = (
         "Track #",
@@ -1465,7 +1829,11 @@ def write_tsv_outputs(manifest, output_dir):
 
 
 def markdown_table(headers, rows):
-    """Return a compact Markdown table."""
+    """Build a Markdown table from caller-provided headers and row values.
+
+    Values are collapsed to a line, then backslashes and pipes are escaped so
+    source text cannot accidentally split a cell. Headers are trusted fixed text.
+    """
     lines = [
         "| " + " | ".join(headers) + " |",
         "| " + " | ".join("---" for _header in headers) + " |",
@@ -1485,13 +1853,21 @@ def markdown_table(headers, rows):
 
 
 def write_markdown_report(manifest, path):
-    """Write the human-readable project inventory report."""
+    """Replace the compact human-readable inventory report at the supplied Path.
+
+    The parent directory must exist. Summary counts cover the whole manifest;
+    author and example tables are capped at 12 or 20 rows for readability. JSON
+    and TSV provide full detail. Permission/OS failures raise ProjectManifestError.
+    """
     summary = summary_payload(manifest)
     top_authors = {}
 
     for device in manifest.devices:
         top_authors[device.manufacturer] = top_authors.get(device.manufacturer, 0) + 1
 
+    # This page is an overview: rank the most frequent manufacturers, then show
+    # small deterministic slices of detailed inventories. Full JSON/TSV outputs
+    # remain the authoritative way to retrieve every exported row.
     author_rows = sorted(
         top_authors.items(),
         key=lambda item: (-item[1], item[0].lower()),
@@ -1569,7 +1945,12 @@ def write_markdown_report(manifest, path):
 
 
 def write_json_report(manifest, path, json_format):
-    """Write the full JSON project manifest."""
+    """Replace the full manifest JSON in pretty or compact form.
+
+    The caller creates the parent directory first. Both styles preserve Unicode
+    and the same data; only whitespace changes. The trailing newline supports
+    command-line inspection. File write failures become ProjectManifestError.
+    """
     payload = manifest_payload(manifest)
 
     if json_format == "compact":
@@ -1594,7 +1975,12 @@ def write_json_report(manifest, path, json_format):
 
 
 def parse_args():
-    """Parse and validate command-line arguments."""
+    """Parse the ALS path, output location, and independent output suppression flags.
+
+    All three output formats default to enabled. Suppression affects writing, not
+    the parsed inventory. argparse enforces formatting choices and uses the custom
+    error renderer for usage failures; input reading is deferred to run().
+    """
     parser = ManifestArgumentParser(
         description="Extract Ableton project assets, samples, devices, and plugins.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1641,16 +2027,27 @@ def parse_args():
 
 
 def run(args):
-    """Run extraction and write requested output files."""
+    """Parse one set and write each enabled manifest output in a fixed order.
+
+    The parsed argparse namespace supplies Paths as strings and output flags.
+    This function creates/reuses the output directory before reading the input,
+    parses once, then writes Markdown, JSON, and TSV in that order. There is no
+    rollback if a later output fails. On success it returns terminal rows and
+    code 0; missing referenced media are inventory data, not extraction failures.
+    """
     als_path = user_path(args.als_path)
     output_dir = user_path(args.output_dir) if args.output_dir else default_output_dir(als_path)
     started_at = time.perf_counter()
 
+    # Prepare the destination once, then reuse one manifest for every format.
+    # The directory can remain even if input parsing later fails.
     ensure_output_dir(output_dir)
     manifest = parse_project_manifest(als_path)
     summary = summary_payload(manifest)
     outputs = []
 
+    # Output flags only control serialization. All requested writers consume
+    # the same parsed data, and each successful path is listed in terminal output.
     if not args.no_markdown:
         markdown_path = output_dir / "project_inventory.md"
         write_markdown_report(manifest, markdown_path)
@@ -1684,7 +2081,12 @@ def run(args):
 
 
 def main():
-    """CLI entry point."""
+    """Run the CLI and translate expected extraction/write failures to exit code 1.
+
+    Argument parsing can terminate with code 2 before this function's runtime
+    handler. Successful extraction prints the result to stdout; expected runtime
+    errors go to stderr. Importing the module does not execute this entry point.
+    """
     args = parse_args()
 
     try:

@@ -7,6 +7,20 @@ The audit combines project inventory, health findings, and an optional semantic
 diff without shelling out to the individual CLIs. It parses the current manifest
 once and reuses that object across reports to avoid hidden full-project passes.
 
+This module orchestrates the other tools through Python function calls. The
+normal path is main() -> run(): read the current manifest, classify health,
+optionally compare a saved baseline, then write the component and top-level
+reports. Follow write_bundle_outputs() for file ordering and audit_status()
+for display policy. Extraction details live in extract_project_manifest.py;
+checks and comparison rules live in check_project_health.py and
+diff_als_semantic.py rather than being reimplemented here.
+
+The bundle is a set of reports, not a copied or repaired Live project. Parsing
+reads the Set, while writers replace named reports in the selected output
+directory. Choose that directory to avoid source-file collisions: there is no
+collision guard or bundle transaction, and old report files can remain there.
+The outputs mapping describes only the files registered for the current run.
+
 See ``docs/Project Audit Bundle.md`` for CLI and output documentation.
 
 Author: Evan Musial <evan@evan.engineer>
@@ -20,6 +34,9 @@ from pathlib import Path
 import sys
 import time
 
+# Import report-building functions, not CLI main() wrappers. Keeping orchestration
+# in-process permits one current manifest to feed multiple reports and preserves
+# the same finding/signature policy used by the standalone commands.
 from check_project_health import (
     build_health_findings,
     exit_code_for,
@@ -60,6 +77,8 @@ from extract_project_manifest import (
 SCRIPT_NAME = "audit_project.py"
 SCRIPT_VERSION = "2026.07.14"
 REPORT_TITLE = "Project Audit Results"
+# Bound only the top-level Markdown overview. Health report JSON and the audit
+# payload retain all finding categories and the examples already attached to them.
 MAX_REPORT_FINDINGS = 8
 
 ANSI_RESET = "\033[0m"
@@ -73,10 +92,18 @@ FG_TITLE = "\033[38;5;153m"
 
 
 class AuditArgumentParser(argparse.ArgumentParser):
-    """Argparse subclass that reports argument errors in the tool's style."""
+    """Use the toolkit's error-report layout for invalid audit arguments.
+
+    argparse usage failures stop with code 2 before work begins. Finding/diff gates
+    and expected runtime failures use code 1 through separate paths in run()/main().
+    """
 
     def error(self, message):
-        """Report a usage error in the standard CLI format and exit with 2."""
+        """Write an argument-validation failure to stderr and exit with code 2.
+
+        This does not create the output directory or parse any input Set. Runtime
+        handlers must not reinterpret it as a completed audit with critical findings.
+        """
         print_report(
             "error",
             [("problem", message)],
@@ -87,7 +114,11 @@ class AuditArgumentParser(argparse.ArgumentParser):
 
 
 def stream_supports_color(stream):
-    """Return True when ANSI/xterm-256 color should be emitted."""
+    """Return whether the requested stream can receive ANSI color codes.
+
+    Redirection, NO_COLOR, or TERM=dumb keep reports plain. Check the actual
+    stream rather than assuming stdout and stderr have the same destination.
+    """
     return (
         hasattr(stream, "isatty")
         and stream.isatty()
@@ -97,7 +128,11 @@ def stream_supports_color(stream):
 
 
 def colorize(text, color, *, stream=sys.stdout, bold=False):
-    """Wrap text in ANSI styling when the target stream supports it."""
+    """Return styled text only when the target stream supports it.
+
+    This formats a value without writing it. The final reset prevents a color
+    or bold choice from leaking into later fields in a report.
+    """
     if not stream_supports_color(stream):
         return text
 
@@ -106,14 +141,22 @@ def colorize(text, color, *, stream=sys.stdout, bold=False):
 
 
 def print_kv(label, value, *, stream=sys.stdout):
-    """Print one aligned key/value row."""
+    """Write one aligned label/value row to the caller's output stream.
+
+    Conversion to str happens only for display. The label width is a minimum;
+    long labels are preserved rather than truncated.
+    """
     label_text = colorize(f"{label:<10}", FG_MUTED, stream=stream)
     value_text = colorize(str(value), FG_VALUE, stream=stream)
     print(f"  {label_text} {value_text}", file=stream)
 
 
 def print_report(status, rows, *, stream=sys.stdout, status_color=FG_GREEN):
-    """Print a compact status report matching the rest of the tools."""
+    """Write the toolkit-style title, status, and caller-ordered detail rows.
+
+    Callers choose the status text, color, and exit policy. This function only
+    presents the result, allowing the same layout for success and errors.
+    """
     title = colorize(REPORT_TITLE, FG_TITLE, stream=stream, bold=True)
     print(title, file=stream)
     print_kv("status", colorize(status, status_color, stream=stream), stream=stream)
@@ -123,17 +166,29 @@ def print_report(status, rows, *, stream=sys.stdout, status_color=FG_GREEN):
 
 
 def format_elapsed(started_at):
-    """Return elapsed wall-clock time with stable CLI precision."""
+    """Format elapsed seconds from a perf_counter start reading to three decimals.
+
+    started_at must come from that same monotonic clock. The elapsed CLI row
+    is parsed by scripts/benchmark_validation.py, so its units/shape matter.
+    """
     return f"{time.perf_counter() - started_at:.3f}s"
 
 
 def default_output_dir(als_path):
-    """Return the default project audit output directory."""
+    """Name the bundle directory under the current working directory.
+
+    The input basename, including .als, is followed by .project-audit. A Set opened
+    from another directory does not move the default reports beside that input.
+    """
     return Path.cwd() / f"{als_path.name}.project-audit"
 
 
 def markdown_table(headers, rows):
-    """Return a compact Markdown table."""
+    """Format fixed headers and arbitrary report values into a Markdown table.
+
+    safe_text collapses line breaks; escaping backslashes and pipes protects
+    cell boundaries. Headers are trusted schema text supplied by these tools.
+    """
     lines = [
         "| " + " | ".join(headers) + " |",
         "| " + " | ".join("---" for _header in headers) + " |",
@@ -153,19 +208,26 @@ def markdown_table(headers, rows):
 
 
 def dump_options(json_format):
-    """Return json.dump keyword arguments for the requested formatting style."""
+    """Choose Unicode-preserving JSON whitespace options without changing the data.
+
+    compact removes indentation and optional separator spaces; every other value
+    uses the pretty fallback. The CLI restricts callers to compact or pretty.
+    """
     if json_format == "compact":
         return {"ensure_ascii": False, "separators": (",", ":")}
     return {"ensure_ascii": False, "indent": 2}
 
 
 def diff_snapshot_from_manifest(manifest, als_path):
-    """
-    Build a semantic-diff snapshot while reusing the already parsed manifest.
+    """Build the current Set's comparison snapshot while reusing its parsed manifest.
 
-    Locator signatures still require the locator parser, but this avoids parsing
-    the current project's manifest a second time when an audit includes --before.
+    Manifest fields/counters and signature helpers must match semantic_snapshot()
+    in diff_als_semantic.py. Detailed locator/timing rows still require a locator
+    parser pass, because ProjectManifest retains only timing counts. No locator
+    export files are written. Use stable saved inputs to keep both reads coherent.
     """
+    # Reuse inventory records, but do not invent detailed timing from raw counts.
+    # This is the extra pass enabled by --before; the default audit avoids it.
     locator_extraction = extract_locator_data(als_path)
 
     return {
@@ -181,7 +243,16 @@ def diff_snapshot_from_manifest(manifest, als_path):
 
 
 def audit_status(health_report, semantic_diff):
-    """Return the top-level audit status."""
+    """Select display status in critical, review, warning, then healthy priority.
+
+    Critical health blocks take precedence over a changed baseline. Otherwise a
+    semantic difference requests review before ordinary health warnings. This
+    status does not determine the exit code: run() separately applies --fail-on
+    and --fail-on-diff, so critical/review can be displayed with code zero.
+    """
+    # Availability blockers dominate the headline. A diff requiring review does
+    # not erase critical health evidence, while review outranks a warning-only
+    # health report when there is no blocker.
     if health_report["status"] == "critical":
         return "critical"
     if semantic_diff is not None and semantic_diff["status"] == "different":
@@ -192,7 +263,11 @@ def audit_status(health_report, semantic_diff):
 
 
 def status_color(status):
-    """Return the report color for an audit status."""
+    """Choose the display color for the top-level audit status.
+
+    Critical is red, warning/review are yellow, and other values use green. The
+    selected failure thresholds do not change these evidence-oriented colors.
+    """
     if status == "critical":
         return FG_RED
     if status in ("warning", "review"):
@@ -201,7 +276,12 @@ def status_color(status):
 
 
 def diff_summary(semantic_diff):
-    """Return compact semantic-diff counts for the audit payload."""
+    """Return compact comparison counts, or None when no baseline comparison ran.
+
+    Full per-category rows remain in the separate semantic diff output. The total
+    change count includes summary metric changes; added/removed counts cover only
+    signature occurrences, so these metrics are not interchangeable.
+    """
     if semantic_diff is None:
         return None
 
@@ -218,7 +298,13 @@ def diff_summary(semantic_diff):
 
 
 def handoff_summary(health_report, semantic_diff):
-    """Return a small, script-friendly handoff summary."""
+    """Expose selected finding-presence flags and the two component statuses.
+
+    Flags use stable health category names rather than interpreting display text.
+    They are a convenient subset of the full findings, not a comprehensive ready
+    or not-ready verdict. No baseline becomes not_run, distinct from a completed
+    comparison that found no differences.
+    """
     return {
         "health_status": health_report["status"],
         "semantic_diff_status": semantic_diff["status"] if semantic_diff else "not_run",
@@ -252,7 +338,14 @@ def audit_payload(
     fail_on_diff,
     exit_code,
 ):
-    """Return the JSON-friendly top-level audit payload."""
+    """Assemble the top-level JSON-ready audit from already computed component data.
+
+    outputs maps labels to Paths for this run; normalized absolute strings make
+    those paths usable by report consumers. The embedded health findings reuse
+    their existing bounded item examples. Performance metadata describes the
+    orchestration strategy, not measured timings or proof of installed-Live
+    compatibility. This function writes no files and does not reparse the Set.
+    """
     status = audit_status(health_report, semantic_diff)
 
     return {
@@ -268,6 +361,9 @@ def audit_payload(
                 "major_version": manifest.ableton_major_version,
                 "minor_version": manifest.ableton_minor_version,
             },
+            # These booleans record which orchestration paths this command uses. They
+            # are intentionally distinct from timing measurements or assertions about
+            # what Live itself did with the Set.
             "performance": {
                 "manifest_reused_for_health": True,
                 "full_locator_exports_written": False,
@@ -293,7 +389,12 @@ def audit_payload(
 
 
 def top_findings(health_report):
-    """Return the most useful finding rows for the Markdown audit."""
+    """Select up to eight finding rows in the health checker's priority order.
+
+    Do not sort by item count: a low-count availability blocker should remain
+    ahead of a high-count hygiene warning. The full findings stay in health JSON
+    and the top-level payload even when this Markdown overview shows a subset.
+    """
     return [
         (
             finding["severity"],
@@ -306,7 +407,14 @@ def top_findings(health_report):
 
 
 def write_audit_markdown(payload, path):
-    """Write the top-level human-readable Project Audit report."""
+    """Replace the top-level human-readable audit report using an assembled payload.
+
+    The caller has already created the directory. This writer renders handoff
+    flags, selected inventory metrics, prioritized health findings, optional diff
+    counts, and the current run's file registry. It does not inspect disk or decide
+    policy. Direct-write failures become ProjectManifestError and may leave a
+    partial file; earlier component reports are not rolled back.
+    """
     summary = payload["summary"]
     health = payload["health"]
     semantic_diff = payload["semantic_diff"]
@@ -371,6 +479,8 @@ def write_audit_markdown(payload, path):
         "",
     ]
 
+    # Use the health checker's priority order and show a compact excerpt.
+    # The complete category list remains available through the component reports.
     finding_rows = top_findings(health)
     if finding_rows:
         lines.extend(
@@ -387,6 +497,8 @@ def write_audit_markdown(payload, path):
 
     lines.extend(["## Semantic Diff", ""])
 
+    # No baseline is different from an unchanged baseline. Keep that distinction
+    # visible so readers cannot mistake a skipped comparison for a passing one.
     if semantic_diff is None:
         lines.extend(["No baseline was provided, so semantic diff was not run.", ""])
     else:
@@ -406,6 +518,9 @@ def write_audit_markdown(payload, path):
             ]
         )
 
+    # Render the registry supplied by write_bundle_outputs, not a directory
+    # listing. Old optional files can remain in reused directories and are not
+    # part of this run merely because they still exist on disk.
     lines.extend(
         [
             "## Generated Files",
@@ -436,7 +551,12 @@ def write_audit_markdown(payload, path):
 
 
 def write_audit_json(payload, path, json_format):
-    """Write the top-level JSON Project Audit report."""
+    """Replace the top-level JSON audit using the requested whitespace style.
+
+    The parent directory must exist. Unicode is preserved and a final newline is
+    added. OS failures become ProjectManifestError; writes are direct rather than
+    atomic, matching the component-report writers in this bundle.
+    """
     try:
         with path.open("w", encoding="utf-8") as out:
             json.dump(payload, out, **dump_options(json_format))
@@ -454,7 +574,13 @@ def write_audit_json(payload, path, json_format):
 
 
 def parse_args():
-    """Parse and validate command-line arguments."""
+    """Parse the input Set, optional baseline, output controls, and independent gates.
+
+    Default output includes manifest/health/top-level reports plus TSV tables,
+    and finding-based failure defaults to critical. --no-tsv affects only detailed
+    tables. --fail-on-diff changes the exit policy only when a baseline actually
+    produces a semantic comparison; it does not require --before during parsing.
+    """
     parser = AuditArgumentParser(
         description="Build a bundled Ableton project audit report.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -519,9 +645,22 @@ def write_bundle_outputs(
     args,
     exit_code,
 ):
-    """Write all requested bundle files and return output path labels."""
+    """Write component reports, then top-level reports, returning their registry and payload.
+
+    manifest/findings/health_report describe the same already parsed current Set.
+    If semantic_diff_data is present, diff_sections and diff_summary_changes must
+    be the comparison that produced it, and before_path must identify its baseline.
+    args supplies the formatting/output flags and exit_code is precomputed policy.
+
+    The existing output directory is the caller's responsibility. Writes happen
+    sequentially: manifest, optional TSV, health, optional diff, then top-level
+    audit. No rollback or stale-file removal occurs. Register both top-level Paths
+    before building their payload so the file list can include the reports themselves.
+    """
     outputs = {}
 
+    # 1. Serialize the same manifest into the overview, full JSON, and optional
+    # tables. Each path is registered only after its component write succeeds.
     inventory_markdown = output_dir / "project_inventory.md"
     write_manifest_markdown_report(manifest, inventory_markdown)
     outputs["project_inventory_markdown"] = inventory_markdown
@@ -534,6 +673,9 @@ def write_bundle_outputs(
         for path in write_tsv_outputs(manifest, output_dir):
             outputs[path.stem] = path
 
+    # 2. Pass the existing manifest and findings to health writers. Calling the
+    # standalone health CLI here would repeat parsing and could produce different
+    # host-resolution results if files changed between reads.
     health_markdown = output_dir / "project_health.md"
     write_health_markdown_report(
         manifest,
@@ -555,6 +697,9 @@ def write_bundle_outputs(
     )
     outputs["project_health_json"] = health_json
 
+    # 3. Only register/write diff outputs for a comparison requested this run.
+    # This does not delete semantic_diff files left by an earlier run with
+    # a baseline; callers should consult the returned registry.
     if semantic_diff_data is not None:
         diff_markdown = output_dir / "semantic_diff.md"
         write_diff_markdown_report(
@@ -577,6 +722,9 @@ def write_bundle_outputs(
         )
         outputs["semantic_diff_json"] = diff_json
 
+    # 4. Reserve the top-level names before assembling their self-describing
+    # file registry. Write the summary last so it refers to the component outputs
+    # that have already completed. A final write error still has no bundle rollback.
     audit_markdown = output_dir / "project_audit.md"
     audit_json = output_dir / "project_audit.json"
     outputs["project_audit_markdown"] = audit_markdown
@@ -600,14 +748,29 @@ def write_bundle_outputs(
 
 
 def run(args):
-    """Run the audit and write the bundle."""
+    """Extract the current Set once, optionally compare a baseline, and write an audit bundle.
+
+    args is the validated argparse namespace. The output directory is created
+    before reading inputs and reused if it already exists. Manifest data is shared
+    by health and audit summaries. A requested baseline adds its own snapshot reads
+    plus current locator extraction for detailed semantic signatures.
+
+    Compute process gates independently of display status, then write reports even
+    when findings/differences produce code 1. Expected parsing/write errors instead
+    propagate to main(). Successful completion returns terminal rows and the
+    selected exit code; it does not certify that Live can load or render the Set.
+    """
     als_path = user_path(args.als_path)
     before_path = user_path(args.before) if args.before else None
     output_dir = user_path(args.output_dir) if args.output_dir else default_output_dir(als_path)
     started_at = time.perf_counter()
 
+    # Create/reuse the destination before any input read. This can leave an
+    # empty directory after parsing fails and does not clean outputs from older runs.
     ensure_output_dir(output_dir)
 
+    # 1. Parse the current inventory once, then derive health evidence from it.
+    # These same objects feed every component writer and the final audit summary.
     manifest = parse_project_manifest(als_path)
     findings = build_health_findings(manifest, als_path)
     health_report = health_payload(manifest, findings, als_path, args.fail_on)
@@ -615,6 +778,9 @@ def run(args):
     diff_summary_changes = []
     diff_sections = []
 
+    # 2. Optional comparison work is deliberately outside the default path.
+    # The baseline uses the standalone snapshot builder; the current side borrows
+    # the inventory we already have and adds only detailed locator/timing extraction.
     if before_path:
         before_snapshot = semantic_snapshot(before_path)
         after_snapshot = diff_snapshot_from_manifest(manifest, als_path)
@@ -629,6 +795,9 @@ def run(args):
             diff_sections,
         )
 
+    # 3. Apply two independent process gates. A semantic difference only forces
+    # failure when requested; a health finding can independently force failure.
+    # The headline status still describes the evidence regardless of these gates.
     exit_code = exit_code_for(findings, args.fail_on)
     if (
         args.fail_on_diff
@@ -637,6 +806,9 @@ def run(args):
     ):
         exit_code = 1
 
+    # 4. Write reports even when the chosen policy means code 1. A failing
+    # health/diff gate is a completed, useful audit; an exception during a write
+    # is a separate runtime failure and is rendered by main().
     outputs, payload = write_bundle_outputs(
         manifest,
         findings,
@@ -676,7 +848,12 @@ def run(args):
 
 
 def main():
-    """CLI entry point."""
+    """Run the audit CLI and render expected extraction/serialization failures.
+
+    parse_args can exit with usage code 2 before the runtime handler. Shared
+    manifest/locator errors produce a stderr error report and code 1. A completed
+    audit that fails its chosen policy still prints normal results on stdout.
+    """
     args = parse_args()
 
     try:
