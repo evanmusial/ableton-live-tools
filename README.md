@@ -16,10 +16,15 @@ large Ableton Live sets.
 
 ## Current Release
 
-Version `2026.12.16` adds tempo-aware locator intervals, plug-in inventory
-filters and summaries, faster single-pass manifest parsing, and comprehensive
-Python maintainer documentation. Seven-run canonical benchmarks measured
-33.4% faster manifests and 32.4% faster audit bundles.
+Version `2026.12.16-r2` fixes whole-number formatting: zero-precision output
+preserves significant integer zeroes, including `0`, `10`, and `120`. The patch
+covers timeline exports and direct calls to the locator metadata formatter,
+with 84 regression tests passing.
+
+The `2026.12.16` feature release added locator intervals, plug-in inventory
+filters and summaries, single-pass manifest parsing, and Python maintainer
+documentation. Its seven-run canonical benchmarks measured 33.4% faster
+manifests and 32.4% faster audit bundles.
 
 The compatibility suite exercises all six session-file CLIs against the
 canonical project fixture with creator metadata through Live 12.4.17. These are

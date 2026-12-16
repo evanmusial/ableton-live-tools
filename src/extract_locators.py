@@ -62,7 +62,7 @@ import zlib
 # File/report identities are emitted into exports. They are not inferred from
 # argv[0], so temporary benchmark copies still identify the original tool.
 SCRIPT_NAME = "extract_locators.py"
-SCRIPT_VERSION = "2026.12.16"
+SCRIPT_VERSION = "2026.12.16-r2"
 REPORT_TITLE = "Locator Extraction Results"
 # Live coordinates are quarter-note beats, and BPM is quarter notes per minute.
 # Missing timing automation uses 120 BPM and the packed 4/4 enum 201. Pointee IDs
@@ -597,7 +597,8 @@ def format_decimal(value, decimal_places=DEFAULT_METADATA_DECIMAL_PLACES):
     The default is three decimal places regardless of the timestamp ``--precision``
     option. Values that round very close to zero are normalized to positive zero,
     avoiding labels such as ``-0``. The return value is text for TSV/CSV/Markdown;
-    JSON uses numeric values through ``json_value`` instead.
+    JSON uses numeric values through ``json_value`` instead. Direct callers can
+    request zero decimal places without losing significant integer zeroes.
     """
     rounded = round(value, decimal_places)
 
@@ -605,6 +606,10 @@ def format_decimal(value, decimal_places=DEFAULT_METADATA_DECIMAL_PLACES):
         rounded = 0.0
 
     text = f"{rounded:.{decimal_places}f}"
+    # Without a decimal separator, trailing zeroes are integer digits rather
+    # than fractional padding. Keep the whole rounded string, including "0".
+    if decimal_places == 0:
+        return text
     return text.rstrip("0").rstrip(".")
 
 

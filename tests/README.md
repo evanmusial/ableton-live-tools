@@ -36,6 +36,9 @@ The first test layer focuses on stable user-visible behavior:
 - `extract_locators.py` Logic Pro, Pro Tools, Cubase, and Nuendo Standard MIDI marker-map preset output.
 - `extract_locators.py` Adobe Audition marker output, including its `.csv` filename with tab-separated contents.
 - `extract_timeline.py` locator rows compared against locator metadata.
+- Zero-precision numeric formatting in timeline TSV/JSON and both formatting
+  helpers, including integer zeroes, negative values, rounding, unavailable
+  duration fields, and preformatted tempo/ramp labels.
 - `extract_project_manifest.py` Markdown, JSON, and TSV output presence plus semantic inventory counts.
 - `check_project_health.py` Markdown and JSON report output plus expected missing-sample findings and failure-threshold behavior.
 - `diff_als_semantic.py` Markdown and JSON output for an identical-file no-change comparison plus a locator-name change comparison.

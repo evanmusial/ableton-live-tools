@@ -2,6 +2,19 @@
 
 This document records performance findings and export-format candidates for future Ableton Live Tools releases. It is meant to keep profiling notes close to the code without treating unimplemented ideas as shipped behavior.
 
+## 2026.12.16-r2 Patch Validation
+
+The zero-precision patch keeps significant integer digits in timeline exports
+and direct locator metadata formatting calls. Known zero remains `0`, while
+unavailable optional values keep their existing blank/null representation.
+Fractional formatting and rounding remain unchanged.
+
+Validation:
+
+- All 84 tests passed, including helper cases for both formatters and a public timeline CLI test covering numeric fields, clip durations, and preformatted tempo/ramp labels in TSV and JSON.
+- Before version updates, default-precision canonical timeline TSV and JSON matched the `2026.12.16` baseline byte-for-byte. The versioned patch retains identical TSV and equivalent JSON apart from its tool-version field.
+- `git diff --check` passed.
+
 ## 2026.12.16 Release Validation
 
 Locator exports now offer tempo-aware `duration_seconds`, `next_locator`, and

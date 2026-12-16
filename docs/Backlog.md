@@ -12,10 +12,11 @@ Each item keeps a plain status line instead of strike-through text:
 
 ## Current Release
 
-Version `2026.12.16` adds locator intervals, plug-in inventory filters and
-summaries, single-pass manifest timing collection, and comprehensive Python
-maintainer documentation. The six session-file CLIs have creator-metadata smoke
-coverage through Live 12.4.17; installed catalog qualification is separate.
+Version `2026.12.16-r2` fixes zero-precision numeric formatting in timeline
+exports and the locator metadata helper. It retains the locator intervals,
+inventory filters, single-pass manifest parsing, and maintainer documentation
+from `2026.12.16`. All 84 tests pass, with creator-metadata smoke coverage through
+Live 12.4.17; installed catalog qualification is separate.
 
 ## ✅ Delivered
 
@@ -35,6 +36,7 @@ Delivered versions:
 - `2026.06.02`: Standard CSV export, Adobe Audition marker export with `.csv` filenames containing tab-separated marker rows for Audition import compatibility, WebVTT chapter export, CUE sheet export, Markdown report export, and Standard MIDI locator marker export.
 - `2026.06.15`: REAPER marker CSV export, Logic Pro/Pro Tools/Cubase/Nuendo MIDI marker-map presets, optional Standard MIDI timing-map export with tempo and time-signature meta events, single-pass reuse of parsed timing data for MIDI output, and locator timing-context performance cleanup.
 - `2026.12.16`: Tempo-aware duration/previous-interval columns, next-locator labels, explicit blank/null endpoints, and comprehensive parser/export maintainer documentation.
+- `2026.12.16-r2`: Significant integer zeroes retained in direct zero-decimal metadata formatting calls.
 
 ### Extract Timeline
 
@@ -48,6 +50,7 @@ Delivered versions:
 - `2026.05.29`: Compatibility, validation, and performance/output roadmap documentation.
 - `2026.05.31`: XML parser fast paths, target-aware parsing, direct parent/depth path checks, repeatable CLI validation tests, and repeatable benchmark tooling.
 - `2026.06.15`: Timing-context performance cleanup, lazy `details` payload construction, and beat-grid timing reuse.
+- `2026.12.16-r2`: Zero-precision integer formatting fix across numeric fields and tempo/ramp labels, with helper and TSV/JSON CLI regressions.
 
 ### Validation And Benchmark Infrastructure
 

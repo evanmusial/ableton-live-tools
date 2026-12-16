@@ -444,6 +444,84 @@ class CliValidationTests(unittest.TestCase):
 
             self.assertEqual(timeline_rows, expected_rows)
 
+    def test_timeline_zero_precision_preserves_integer_values_in_tsv_and_json(self):
+        """Keep zero and trailing integer zeroes through the public timeline CLI.
+
+        At 120 BPM, beats 0, 20, and 200 fall at 0, 10, and 100 seconds.
+        A twenty-beat clip lasts ten seconds. The final 120-to-100 BPM ramp
+        lasts about 10.94 seconds, rounding to 11, and exercises text values
+        constructed before either serializer runs.
+        Checking TSV and typed JSON together distinguishes actual zero from
+        unavailable duration and catches preformatted JSON value corruption.
+        """
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            als_path = root / "whole-number-timeline.als"
+            table_path = root / "timeline.tsv"
+            json_path = root / "timeline.json"
+            als_path.write_text(
+                """<Ableton><LiveSet>
+                  <MainTrack><DeviceChain><Mixer><AutomationEnvelope>
+                    <EnvelopeTarget><PointeeId Value="8" /></EnvelopeTarget>
+                    <Automation><Events>
+                      <FloatEvent Time="0" Value="120" />
+                      <FloatEvent Time="200" Value="120" />
+                      <FloatEvent Time="220" Value="100" />
+                    </Events></Automation>
+                  </AutomationEnvelope></Mixer></DeviceChain></MainTrack>
+                  <Locators><Locators>
+                    <Locator Id="1"><Time Value="0" /><Name Value="Start" /></Locator>
+                    <Locator Id="2"><Time Value="20" /><Name Value="Ten seconds" /></Locator>
+                    <Locator Id="3"><Time Value="200" /><Name Value="Hundred seconds" /></Locator>
+                  </Locators></Locators>
+                  <Tracks><AudioTrack Id="1"><DeviceChain><MainSequencer>
+                    <ClipTimeable><ArrangerAutomation><Events>
+                      <AudioClip Id="7" Time="0">
+                        <Name Value="Ten-second clip" /><CurrentEnd Value="20" />
+                      </AudioClip>
+                    </Events></ArrangerAutomation></ClipTimeable>
+                  </MainSequencer></DeviceChain></AudioTrack></Tracks>
+                </LiveSet></Ableton>""",
+                encoding="utf-8",
+            )
+            self.run_cli(
+                TIMELINE_SCRIPT, als_path, "--precision=0",
+                "--event-types=tempo,tempo_ramp,locator,clip_start,clip_end",
+                "--columns=event_type,wall_seconds,absolute_beats,tempo_bpm,value,duration_seconds",
+                "--output", table_path, "--json", json_path,
+            )
+            with table_path.open(newline="", encoding="utf-8") as stream:
+                table = {(row["Event Type"], row["Absolute Beats"]): row
+                         for row in csv.DictReader(stream, delimiter="\t")}
+            payload = json.loads(json_path.read_text(encoding="utf-8"))
+            events = {(row["event_type"], row["absolute_beats"]): row
+                      for row in payload["events"]}
+            expected = {
+                ("tempo", "0"): ("0", "120", "120", ""),
+                ("tempo", "200"): ("100", "120", "120", ""),
+                ("tempo", "220"): ("111", "100", "100", ""),
+                ("tempo_ramp", "200"): ("100", "120", "120 -> 100 BPM", "11"),
+                ("locator", "0"): ("0", "120", "Start", ""),
+                ("locator", "20"): ("10", "120", "Ten seconds", ""),
+                ("locator", "200"): ("100", "120", "Hundred seconds", ""),
+                ("clip_start", "0"): ("0", "120", "audio", ""),
+                ("clip_end", "20"): ("10", "120", "audio", "10"),
+            }
+            self.assertEqual(set(table), set(expected))
+            self.assertEqual(len(events), len(expected))
+            for (event_type, beat), (seconds, bpm, value, duration) in expected.items():
+                with self.subTest(event_type=event_type, beat=beat):
+                    row = table[event_type, beat]
+                    self.assertEqual(
+                        (row["Wall Seconds"], row["Tempo (BPM)"], row["Value"], row["Duration Seconds"]),
+                        (seconds, bpm, value, duration),
+                    )
+                    event = events[event_type, float(beat)]
+                    self.assertEqual(event["wall_seconds"], float(seconds))
+                    self.assertEqual(event["tempo_bpm"], float(bpm))
+                    self.assertEqual(event["value"], value)
+                    self.assertEqual(event["duration_seconds"], float(duration) if duration else None)
+
     def test_project_manifest_outputs_inventory_tables(self):
         """Retain the canonical project's complete inventory categories and counts.
 
